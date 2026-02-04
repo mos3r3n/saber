@@ -557,13 +557,7 @@ logical :: valid
 call mpl%prog_init(samp%nc2b)
 
 do ic2b=1,samp%nc2b
-   ! Check if this column is valid (no missing values, positive diagonal for auto-covariance)
-   valid = mpl%msv%isallnot(auto_c2b(:,:,ic2b)).and.mpl%msv%isallnot(cross_c2b(:,:,ic2b))
-   do il0=1,geom%nl0
-      if (.not.(auto_c2b(il0,il0,ic2b)>zero)) valid = .false.
-   end do
 
-   if (valid) then
       ! Compute effective cross-covariance
       if (nam%vbal_diag_reg(vbal_blk%iv,vbal_blk%jv)) then
          ! Keep diagonal coefficients only
@@ -581,7 +575,7 @@ do ic2b=1,samp%nc2b
          ! Diagonal auto-covariance inversion
          auto_inv = zero
          do il0=1,geom%nl0
-            auto_inv(il0,il0) = one/auto_c2b(il0,il0,ic2b)
+            auto_inv(il0,il0) = one/max(auto_c2b(il0,il0,ic2b), 1.e-8)
          end do
       else
          ! Full auto-covariance inversion
@@ -598,10 +592,6 @@ do ic2b=1,samp%nc2b
 
       ! Compute the regression
       vbal_blk%reg_c2b(:,:,ic2b) = matmul(cross_eff,auto_inv)
-   else
-      ! No regression
-      vbal_blk%reg_c2b(:,:,ic2b) = zero
-   end if
 
    ! Compute explained variance
    explained_cov = matmul(vbal_blk%reg_c2b(:,:,ic2b),matmul(auto_c2b(:,:,ic2b),transpose(vbal_blk%reg_c2b(:,:,ic2b))))
