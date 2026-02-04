@@ -37,7 +37,7 @@ find_package( MPI REQUIRED COMPONENTS Fortran )
 find_package( NetCDF REQUIRED COMPONENTS C Fortran )
 find_package( eckit 1.24.4 REQUIRED COMPONENTS MPI )
 find_package( fckit 0.11.0 REQUIRED )
-find_package( atlas 0.35.0 REQUIRED COMPONENTS OMP_Fortran TESSELATION)
+find_package( atlas 0.35.0 REQUIRED COMPONENTS OMP_Fortran)
 
 if( ENABLE_MKL )
     find_package( MKL )
