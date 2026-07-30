@@ -677,4 +677,115 @@ call bump_registry%remove(key_bump)
 
 end subroutine bump_dealloc_c
 
+!----------------------------------------------------------------------
+! Subroutine: bump_add_member_band_c
+!> Add member into bump%sdl%ens(iband)
+!----------------------------------------------------------------------
+subroutine bump_add_member_band_c(key_bump,c_afieldset,ie,iband) bind(c,name='bump_add_member_band_f90')
+
+implicit none
+
+! Passed variables
+integer(c_int),intent(in) :: key_bump       !< BUMP
+type(c_ptr),intent(in),value :: c_afieldset !< ATLAS fieldset pointer
+integer(c_int),intent(in) :: ie             !< Member index
+integer(c_int),intent(in) :: iband          !< Band index
+
+! Local variables
+type(bump_type),pointer :: bump
+type(fieldset_type) :: f_fieldset
+
+! Interface
+call bump_registry%get(key_bump,bump)
+f_fieldset = atlas_fieldset(c_afieldset)
+
+! Call Fortran
+call bump%add_member_band(f_fieldset,ie,iband)
+
+end subroutine bump_add_member_band_c
+
+!----------------------------------------------------------------------
+! Subroutine: bump_apply_sdl_sqrt_c
+!> SDL square-root application
+!----------------------------------------------------------------------
+subroutine bump_apply_sdl_sqrt_c(key_bump,c_afield,c_afieldset,offset) bind(c,name='bump_apply_sdl_sqrt_f90')
+
+implicit none
+
+! Passed variables
+integer(c_int),intent(in) :: key_bump       !< BUMP
+type(c_ptr),intent(in),value :: c_afield    !< ATLAS field pointer
+type(c_ptr),intent(in),value :: c_afieldset !< ATLAS fieldset pointer
+integer(c_int),intent(in) :: offset         !< Control vector offset
+
+! Local variable
+type(bump_type),pointer :: bump
+type(atlas_field) :: f_acv
+type(fieldset_type) :: f_fieldset
+
+! Interface
+call bump_registry%get(key_bump,bump)
+f_acv = atlas_field(c_afield)
+f_fieldset = atlas_fieldset(c_afieldset)
+
+! Call Fortran
+call bump%apply_sdl_sqrt(f_acv,f_fieldset,offset)
+
+end subroutine bump_apply_sdl_sqrt_c
+
+!----------------------------------------------------------------------
+! Subroutine: bump_apply_sdl_sqrt_ad_c
+!> SDL square-root adjoint application
+!----------------------------------------------------------------------
+subroutine bump_apply_sdl_sqrt_ad_c(key_bump,c_afieldset,c_afield,offset) bind(c,name='bump_apply_sdl_sqrt_ad_f90')
+
+implicit none
+
+! Passed variables
+integer(c_int),intent(in) :: key_bump       !< BUMP
+type(c_ptr),intent(in),value :: c_afieldset !< ATLAS fieldset pointer
+type(c_ptr),intent(in),value :: c_afield    !< ATLAS field pointer
+integer(c_int),intent(in) :: offset         !< Control vector offset
+
+! Local variable
+type(bump_type),pointer :: bump
+type(fieldset_type) :: f_fieldset
+type(atlas_field) :: f_acv
+
+! Interface
+call bump_registry%get(key_bump,bump)
+f_fieldset = atlas_fieldset(c_afieldset)
+f_acv = atlas_field(c_afield)
+
+! Call Fortran
+call bump%apply_sdl_sqrt_ad(f_fieldset,f_acv,offset)
+
+end subroutine bump_apply_sdl_sqrt_ad_c
+
+!----------------------------------------------------------------------
+! Subroutine: bump_apply_sdl_bens_c
+!> Full SDL localized covariance application
+!----------------------------------------------------------------------
+subroutine bump_apply_sdl_bens_c(key_bump,c_afieldset) bind(c,name='bump_apply_sdl_bens_f90')
+
+implicit none
+
+! Passed variables
+integer(c_int),intent(in) :: key_bump       !< BUMP
+type(c_ptr),intent(in),value :: c_afieldset !< ATLAS fieldset pointer
+
+! Local variable
+type(bump_type),pointer :: bump
+type(fieldset_type) :: f_fieldset
+
+! Interface
+call bump_registry%get(key_bump,bump)
+f_fieldset = atlas_fieldset(c_afieldset)
+
+! Call Fortran
+call bump%apply_sdl_bens(f_fieldset)
+
+end subroutine bump_apply_sdl_bens_c
+
+
 end module type_bump_interface

@@ -975,6 +975,23 @@
 #:set subr_list = subr_list + ["rng_rand_gau_r4"]
 #:set subr_list = subr_list + ["rng_rand_gau_r5"]
 #:set subr_list = subr_list + ["rng_rand_gau_r6"]
+! Scale-dependent localization (SDL) subroutines
+#:set subr_list = subr_list + ["bump_add_member_band"]
+#:set subr_list = subr_list + ["bump_apply_sdl_sqrt"]
+#:set subr_list = subr_list + ["bump_apply_sdl_sqrt_ad"]
+#:set subr_list = subr_list + ["bump_apply_sdl_bens"]
+#:set subr_list = subr_list + ["sdl_setup"]
+#:set subr_list = subr_list + ["sdl_alloc_cv"]
+#:set subr_list = subr_list + ["sdl_get_cv_size"]
+#:set subr_list = subr_list + ["sdl_apply_sqrt"]
+#:set subr_list = subr_list + ["sdl_apply_sqrt_ad"]
+#:set subr_list = subr_list + ["sdl_apply_bens"]
+#:set subr_list = subr_list + ["sdl_test_adjoint"]
+#:set subr_list = subr_list + ["nicas_blk_clone_from"]
+#:set subr_list = subr_list + ["nicas_blk_rebuild_convol"]
+#:set subr_list = subr_list + ["nicas_cmp_rebuild_convol"]
+
 #:set subr_list_size = len(subr_list)
 
 #:endmute
+

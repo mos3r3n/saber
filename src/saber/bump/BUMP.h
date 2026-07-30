@@ -55,6 +55,7 @@ class BUMP {
 
   // Add ensemble
   void addEnsemble(const oops::FieldSets &);
+  void addEnsembleSdl(const oops::FieldSets &, const size_t & nband);
 
   // Dual resolution setup
   void dualResolutionSetup(const atlas::FunctionSpace &,
@@ -84,6 +85,9 @@ class BUMP {
   size_t getCvSize() const;
   void multiplyNicasSqrt(const atlas::Field &, oops::FieldSet3D &, const size_t &) const;
   void multiplyNicasSqrtAd(const oops::FieldSet3D &, atlas::Field &, const size_t &) const;
+  void multiplyNicasBens(oops::FieldSet3D &) const;
+  void multiplySdlSqrt(const atlas::Field &, oops::FieldSet3D &, const size_t &) const;
+  void multiplySdlSqrtAd(const oops::FieldSet3D &, atlas::Field &, const size_t &) const;
 
  private:
   std::vector<int> keyBUMP_;

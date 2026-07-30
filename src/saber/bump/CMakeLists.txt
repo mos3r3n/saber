@@ -67,6 +67,7 @@ type_nicas_blk.fypp
 type_nicas_cmp.fypp
 type_rng.fypp
 type_samp.fypp
+type_sdl.fypp
 type_tree.fypp
 type_var.fypp
 type_vbal.fypp

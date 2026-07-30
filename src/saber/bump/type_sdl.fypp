@@ -1,0 +1,451 @@
+#:include 'instrumentation.fypp'
+!----------------------------------------------------------------------
+! Module: type_sdl
+!> Cross-scale Scale-Dependent Localization (Buehner & Shlyaeva 2015) on
+!> the existing multi-group NICAS: each block = one band, all blocks share
+!> band-1's subgrid, one control field per member shared across bands.
+!>
+!>   dx = sum_e sum_j eta_e^(j) o L_j^{1/2}(alpha_e)   (alpha_e SHARED over bands)
+!>   B  = sum_{j,j'} L_{jj'} o C_{jj'},  L_{jj'}=L_j^{1/2}L_{j'}^{1/2 T}  (PSD)
+!>
+!> Control vector: ONE cv_type with ne blocks (block ie = member ie's
+!> shared control on band-1's subgrid). cv%n = ne x (band-1 size), so the
+!> SABER offset/size plumbing works unchanged.
+!----------------------------------------------------------------------
+module type_sdl
+
+use tools_const, only: zero,one
+use tools_kinds, only: kind_real
+use type_cmat, only: cmat_type
+use type_cv, only: cv_type
+use type_ens, only: ens_type
+use type_geom, only: geom_type
+use type_mpl, only: mpl_type
+use type_nam, only: nam_type
+use type_nicas, only: nicas_type
+use type_rng, only: rng_type
+
+implicit none
+
+type sdl_type
+   integer :: nband                          !< Number of bands (= nam%ng)
+   integer :: ne                             !< Ensemble size (same for all bands)
+   logical :: cross_scale = .true.           !< .true.: shared control field across bands (full B, cross-scale terms); .false.: per-band control field (block-diagonal B, no cross-scale terms)
+   type(nicas_type) :: nicas                 !< Multi-group NICAS; blk(j)=band j, SHARED subgrid
+   type(ens_type),allocatable :: ens(:)      !< Per-band ensembles (1:nband)
+contains
+   procedure :: setup         => sdl_setup
+   procedure :: alloc_cv      => sdl_alloc_cv
+   procedure :: get_cv_size   => sdl_get_cv_size
+   procedure :: apply_sqrt    => sdl_apply_sqrt
+   procedure :: apply_sqrt_ad => sdl_apply_sqrt_ad
+   procedure :: apply_bens    => sdl_apply_bens
+   procedure :: test_adjoint  => sdl_test_adjoint
+end type sdl_type
+
+private
+public :: sdl_type
+
+contains
+
+!----------------------------------------------------------------------
+! Subroutine: sdl_setup
+!> Build band blocks on a SHARED subgrid (band 1 full, others cloned +
+!> convolution-rebuilt), or read pre-calculated blocks. cmat%blk(j) holds
+!> band j's rh/rv (from the groups config); block 1 = SHORTEST band.
+!----------------------------------------------------------------------
+subroutine sdl_setup(sdl,mpl,rng,nam,geom,cmat)
+
+implicit none
+
+class(sdl_type),intent(inout) :: sdl   !< SDL data
+type(mpl_type),intent(inout) :: mpl    !< MPI data
+type(rng_type),intent(inout) :: rng    !< Random number generator
+type(nam_type),intent(in) :: nam       !< Namelist
+type(geom_type),intent(in) :: geom     !< Geometry
+type(cmat_type),intent(inout) :: cmat  !< C matrix with nband blocks (per-band rh/rv)
+
+integer :: jb,ns1
+
+@:set_name(sdl_setup)
+@:probe_in()
+
+sdl%nband = nam%ng
+sdl%ne = nam%ens1_ne/sdl%nband   ! per-band size (ensemble is band-major: nband*ne total)
+sdl%cross_scale = nam%sdl_cross_scale
+if (.not.allocated(sdl%nicas%blk)) allocate(sdl%nicas%blk(sdl%nband))
+sdl%nicas%allocated = .true.
+do jb=1,sdl%nband
+   ! Mirror the block initialization done by nicas alloc in the normal path
+   sdl%nicas%blk(jb)%ig = jb
+   sdl%nicas%blk(jb)%verbosity = .true.
+end do
+
+if (nam%load_nicas_local.or.nam%load_nicas_global) then
+   ! Pre-calculated path: read all band blocks (must share a subgrid)
+   if (nam%load_nicas_local) then
+      call sdl%nicas%read_local(mpl,nam,geom)
+   else
+      call sdl%nicas%read_global(mpl,nam,geom)
+   end if
+   ns1 = sdl%nicas%blk(1)%cmp(1)%ns
+   do jb=2,sdl%nband
+      if (sdl%nicas%blk(jb)%cmp(1)%ns/=ns1) call mpl%abort('${subr}$', &
+ & 'pre-calculated SDL bands do not share a subgrid; regenerate with one SDL run')
+   end do
+else
+   ! Compute path: band 1 full, others cloned + convolution-rebuilt
+   sdl%nicas%blk(1)%ncmp = nam%fit_ncmp
+   call sdl%nicas%blk(1)%copy_cmat(mpl,nam,geom,cmat%blk(1))
+   call sdl%nicas%blk(1)%compute_parameters(mpl,rng,nam,geom)
+   do jb=2,sdl%nband
+      sdl%nicas%blk(jb)%ncmp = nam%fit_ncmp
+      call sdl%nicas%blk(jb)%clone_from(mpl,sdl%nicas%blk(1))
+      ! clone_from deep-copies band 1 wholesale, so re-stamp this band's index
+      ! (block and all components) and keep verbosity on.
+      sdl%nicas%blk(jb)%ig = jb
+      sdl%nicas%blk(jb)%verbosity = .true.
+      if (allocated(sdl%nicas%blk(jb)%cmp)) sdl%nicas%blk(jb)%cmp(:)%ig = jb
+      call sdl%nicas%blk(jb)%copy_cmat(mpl,nam,geom,cmat%blk(jb))
+      call sdl%nicas%blk(jb)%rebuild_convol(mpl,rng,nam,geom)
+   end do
+   if (nam%write_nicas_local)  call sdl%nicas%write_local(mpl,nam,geom)
+   if (nam%write_nicas_global) call sdl%nicas%write_global(mpl,nam,geom)
+end if
+
+! Compute the mean of each band ensemble (get_c0('pert') subtracts ens%mean,
+! which must be initialized before any apply)
+do jb=1,sdl%nband
+   if (allocated(sdl%ens)) then
+      if (sdl%ens(jb)%loaded) call sdl%ens(jb)%compute_mean(mpl,nam,geom)
+   end if
+end do
+
+@:probe_out()
+
+end subroutine sdl_setup
+
+!----------------------------------------------------------------------
+! Subroutine: sdl_alloc_cv
+!> Allocate the SDL control vector: ONE cv with ne blocks, each block =
+!> band-1's layout (shared control per member). Mirrors nicas_alloc_cv.
+!----------------------------------------------------------------------
+subroutine sdl_alloc_cv(sdl,mpl,nam,geom,cv,getsizeonly)
+
+implicit none
+
+class(sdl_type),intent(inout) :: sdl       !< SDL data
+type(mpl_type),intent(inout) :: mpl        !< MPI data
+type(nam_type),intent(in) :: nam           !< Namelist
+type(geom_type),intent(in) :: geom         !< Geometry
+type(cv_type),intent(inout) :: cv          !< Control vector
+logical,intent(in),optional :: getsizeonly !< Size only (no allocation)
+
+integer :: ie,icmp,n
+logical :: lgetsizeonly
+
+@:set_name(sdl_alloc_cv)
+@:probe_in()
+
+lgetsizeonly = .false.
+if (present(getsizeonly)) lgetsizeonly = getsizeonly
+
+cv%n = 0
+! Cross-scale: ONE control block per member (ne), shared across bands => cross terms.
+! No-cross:    one control block per (band,member) (nband*ne) => block-diagonal B.
+! Block layout is band-1's in both cases (all bands share band-1's subgrid, same nsa).
+if (sdl%cross_scale) then
+   cv%nb = sdl%ne
+else
+   cv%nb = sdl%nband*sdl%ne
+end if
+allocate(cv%b_to_g(cv%nb))
+allocate(cv%blk(cv%nb))
+
+do ie=1,cv%nb
+   cv%b_to_g(ie) = 1                                   ! every block uses band-1 layout
+   cv%blk(ie)%ncmp = sdl%nicas%blk(1)%ncmp
+   allocate(cv%blk(ie)%cmp(cv%blk(ie)%ncmp))
+   do icmp=1,cv%blk(ie)%ncmp
+      n = sdl%nicas%blk(1)%cmp(icmp)%nsa
+      if (nam%same_horizontal) n = n*geom%nl0
+      call cv%blk(ie)%cmp(icmp)%alloc(mpl,n,lgetsizeonly)
+      cv%n = cv%n+cv%blk(ie)%cmp(icmp)%n
+   end do
+end do
+
+@:probe_out()
+
+end subroutine sdl_alloc_cv
+
+!----------------------------------------------------------------------
+! Subroutine: sdl_get_cv_size
+!> Total SDL control-vector size (ne x band-1 size).
+!----------------------------------------------------------------------
+subroutine sdl_get_cv_size(sdl,mpl,nam,geom,n)
+
+implicit none
+
+class(sdl_type),intent(inout) :: sdl  !< SDL data
+type(mpl_type),intent(inout) :: mpl   !< MPI data
+type(nam_type),intent(in) :: nam      !< Namelist
+type(geom_type),intent(in) :: geom    !< Geometry
+integer,intent(out) :: n              !< Control-vector size
+
+type(cv_type) :: cv
+
+@:set_name(sdl_get_cv_size)
+@:probe_in()
+
+call sdl%alloc_cv(mpl,nam,geom,cv,getsizeonly=.true.)
+n = cv%n
+
+@:probe_out()
+
+end subroutine sdl_get_cv_size
+
+!----------------------------------------------------------------------
+! Subroutine: sdl_apply_sqrt
+!> Forward: fld = sum_e sum_j eta_e^(j) o L_j^{1/2}(cv%blk(ie)), summed
+!> into the physical variables.
+!----------------------------------------------------------------------
+subroutine sdl_apply_sqrt(sdl,mpl,nam,geom,cv,fld)
+
+implicit none
+
+class(sdl_type),intent(inout) :: sdl                          !< SDL data
+type(mpl_type),intent(inout) :: mpl                          !< MPI data
+type(nam_type),intent(in) :: nam                            !< Namelist
+type(geom_type),intent(in) :: geom                          !< Geometry
+type(cv_type),intent(in) :: cv                              !< Control vector (ne blocks)
+real(kind_real),intent(out) :: fld(geom%nc0a,geom%nl0,nam%nv) !< Field
+
+integer :: ie,jb,iv,icv
+real(kind_real),allocatable :: loc2d(:,:)
+real(kind_real),allocatable :: pert(:,:,:)
+real(kind_real) :: inv_sqrt
+
+@:set_name(sdl_apply_sqrt)
+@:probe_in()
+
+! Guard: the SDL operator must be built (bands + ensemble) before any apply.
+! On the pre-computed read/apply path the ensemble is not yet delivered, so
+! this aborts clearly instead of dereferencing unbuilt structures.
+if (.not.allocated(sdl%nicas%blk)) call mpl%abort('${subr}$', &
+ & 'SDL apply called but the SDL NICAS operator was not built (read/apply path '// &
+ & 'did not load the band ensemble; run in calibration mode, or deliver the '// &
+ & 'ensemble at read time via getReadConfs/setReadFields)')
+if (.not.allocated(sdl%ens)) call mpl%abort('${subr}$', &
+ & 'SDL apply called but no band ensemble is loaded')
+
+allocate(loc2d(geom%nc0a,geom%nl0))
+allocate(pert(geom%nc0a,geom%nl0,nam%nv))
+
+inv_sqrt = one/sqrt(real(sdl%ne-1,kind_real))
+
+fld = zero
+do ie=1,sdl%ne
+   do jb=1,sdl%nband
+      ! Cross-scale: shared block cv%blk(ie) for all bands => cross terms.
+      ! No-cross:    per-band block cv%blk((jb-1)*ne+ie) => block-diagonal.
+      if (sdl%cross_scale) then
+         icv = ie
+      else
+         icv = (jb-1)*sdl%ne+ie
+      end if
+      call sdl%nicas%blk(jb)%apply_sqrt(mpl,geom,cv%blk(icv),loc2d)
+      call sdl%ens(jb)%get_c0(mpl,nam,geom,'pert',ie,pert)
+      do iv=1,nam%nv
+         fld(:,:,iv) = fld(:,:,iv)+inv_sqrt*pert(:,:,iv)*loc2d
+      end do
+   end do
+end do
+
+deallocate(loc2d,pert)
+
+@:probe_out()
+
+end subroutine sdl_apply_sqrt
+
+!----------------------------------------------------------------------
+! Subroutine: sdl_apply_sqrt_ad
+!> Adjoint: cv%blk(ie) = sum_j L_j^{1/2 T}( sum_v eta_{e,v}^(j) o fld_v )
+!----------------------------------------------------------------------
+subroutine sdl_apply_sqrt_ad(sdl,mpl,nam,geom,fld,cv)
+
+implicit none
+
+class(sdl_type),intent(inout) :: sdl                          !< SDL data
+type(mpl_type),intent(inout) :: mpl                          !< MPI data
+type(nam_type),intent(in) :: nam                            !< Namelist
+type(geom_type),intent(in) :: geom                          !< Geometry
+real(kind_real),intent(in) :: fld(geom%nc0a,geom%nl0,nam%nv) !< Field
+type(cv_type),intent(inout) :: cv                           !< Control vector (ne blocks)
+
+integer :: ie,jb,iv,icmp,icv,ib
+real(kind_real),allocatable :: loc2d(:,:)
+real(kind_real),allocatable :: pert(:,:,:)
+real(kind_real) :: inv_sqrt
+type(cv_type) :: cv_tmp
+
+@:set_name(sdl_apply_sqrt_ad)
+@:probe_in()
+
+! Guard: the SDL operator must be built (bands + ensemble) before any apply.
+! On the pre-computed read/apply path the ensemble is not yet delivered, so
+! this aborts clearly instead of dereferencing unbuilt structures.
+if (.not.allocated(sdl%nicas%blk)) call mpl%abort('${subr}$', &
+ & 'SDL apply called but the SDL NICAS operator was not built (read/apply path '// &
+ & 'did not load the band ensemble; run in calibration mode, or deliver the '// &
+ & 'ensemble at read time via getReadConfs/setReadFields)')
+if (.not.allocated(sdl%ens)) call mpl%abort('${subr}$', &
+ & 'SDL apply called but no band ensemble is loaded')
+
+allocate(loc2d(geom%nc0a,geom%nl0))
+allocate(pert(geom%nc0a,geom%nl0,nam%nv))
+
+inv_sqrt = one/sqrt(real(sdl%ne-1,kind_real))
+
+! Scratch single-member control vector (reuse block 1 as a temporary)
+call sdl%alloc_cv(mpl,nam,geom,cv_tmp)
+
+! Zero every control block up front. In cross-scale mode each block is then
+! accumulated over all bands (shared control field); in no-cross mode each
+! (band,member) block is written exactly once (block-diagonal).
+do ib=1,cv%nb
+   do icmp=1,cv%blk(ib)%ncmp
+      if (cv%blk(ib)%cmp(icmp)%n>0) cv%blk(ib)%cmp(icmp)%alpha = zero
+   end do
+end do
+
+do ie=1,sdl%ne
+   do jb=1,sdl%nband
+      ! Cross-scale: accumulate all bands into shared cv%blk(ie).
+      ! No-cross:    write per-band cv%blk((jb-1)*ne+ie).
+      if (sdl%cross_scale) then
+         icv = ie
+      else
+         icv = (jb-1)*sdl%ne+ie
+      end if
+
+      ! Adjoint Schur: collapse physical variables onto the band field
+      call sdl%ens(jb)%get_c0(mpl,nam,geom,'pert',ie,pert)
+      loc2d = zero
+      do iv=1,nam%nv
+         loc2d = loc2d+inv_sqrt*pert(:,:,iv)*fld(:,:,iv)
+      end do
+
+      ! Adjoint band sqrt into scratch block, accumulate into cv%blk(icv)
+      call sdl%nicas%blk(jb)%apply_sqrt_ad(mpl,geom,loc2d,cv_tmp%blk(1))
+      do icmp=1,cv%blk(icv)%ncmp
+         if (cv%blk(icv)%cmp(icmp)%n>0) &
+ & cv%blk(icv)%cmp(icmp)%alpha = cv%blk(icv)%cmp(icmp)%alpha+cv_tmp%blk(1)%cmp(icmp)%alpha
+      end do
+   end do
+end do
+
+deallocate(loc2d,pert)
+
+@:probe_out()
+
+end subroutine sdl_apply_sqrt_ad
+
+!----------------------------------------------------------------------
+! Subroutine: sdl_apply_bens
+!> Full localized covariance B y = U(U^T y), PSD by construction.
+!----------------------------------------------------------------------
+subroutine sdl_apply_bens(sdl,mpl,nam,geom,fld)
+
+implicit none
+
+class(sdl_type),intent(inout) :: sdl                            !< SDL data
+type(mpl_type),intent(inout) :: mpl                            !< MPI data
+type(nam_type),intent(in) :: nam                              !< Namelist
+type(geom_type),intent(in) :: geom                            !< Geometry
+real(kind_real),intent(inout) :: fld(geom%nc0a,geom%nl0,nam%nv) !< In: y, out: B y
+
+type(cv_type) :: cv
+real(kind_real),allocatable :: y(:,:,:)
+
+@:set_name(sdl_apply_bens)
+@:probe_in()
+
+! Guard: the SDL operator must be built (bands + ensemble) before any apply.
+! On the pre-computed read/apply path the ensemble is not yet delivered, so
+! this aborts clearly instead of dereferencing unbuilt structures.
+if (.not.allocated(sdl%nicas%blk)) call mpl%abort('${subr}$', &
+ & 'SDL apply called but the SDL NICAS operator was not built (read/apply path '// &
+ & 'did not load the band ensemble; run in calibration mode, or deliver the '// &
+ & 'ensemble at read time via getReadConfs/setReadFields)')
+if (.not.allocated(sdl%ens)) call mpl%abort('${subr}$', &
+ & 'SDL apply called but no band ensemble is loaded')
+
+allocate(y(geom%nc0a,geom%nl0,nam%nv))
+y = fld
+call sdl%alloc_cv(mpl,nam,geom,cv)
+call sdl%apply_sqrt_ad(mpl,nam,geom,y,cv)
+call sdl%apply_sqrt(mpl,nam,geom,cv,fld)
+deallocate(y)
+
+@:probe_out()
+
+end subroutine sdl_apply_bens
+
+!----------------------------------------------------------------------
+! Subroutine: sdl_test_adjoint
+!> Adjoint test: <U cv, fld> == <cv, U^T fld>.
+!----------------------------------------------------------------------
+subroutine sdl_test_adjoint(sdl,mpl,rng,nam,geom)
+
+implicit none
+
+class(sdl_type),intent(inout) :: sdl  !< SDL data
+type(mpl_type),intent(inout) :: mpl   !< MPI data
+type(rng_type),intent(inout) :: rng   !< Random number generator
+type(nam_type),intent(in) :: nam      !< Namelist
+type(geom_type),intent(in) :: geom    !< Geometry
+
+integer :: ie,icmp
+real(kind_real) :: fld1(geom%nc0a,geom%nl0,nam%nv),fld2(geom%nc0a,geom%nl0,nam%nv)
+real(kind_real) :: sum1,sum1_tmp,sum2
+type(cv_type) :: cv1,cv2
+
+@:set_name(sdl_test_adjoint)
+@:probe_in()
+
+call sdl%alloc_cv(mpl,nam,geom,cv1)
+call sdl%alloc_cv(mpl,nam,geom,cv2)
+do ie=1,sdl%ne
+   do icmp=1,cv1%blk(ie)%ncmp
+      if (cv1%blk(ie)%cmp(icmp)%n>0) call rng%rand(zero,one,cv1%blk(ie)%cmp(icmp)%alpha)
+   end do
+end do
+call rng%rand(zero,one,fld2)
+
+call sdl%apply_sqrt(mpl,nam,geom,cv1,fld1)
+call sdl%apply_sqrt_ad(mpl,nam,geom,fld2,cv2)
+
+! <cv1, U^T fld2>  (control-space dot product, summed over members/components)
+sum1 = zero
+do ie=1,sdl%ne
+   do icmp=1,cv1%blk(ie)%ncmp
+      if (cv1%blk(ie)%cmp(icmp)%n>0) then
+         call mpl%dot_prod(cv1%blk(ie)%cmp(icmp)%alpha,cv2%blk(ie)%cmp(icmp)%alpha,sum1_tmp)
+         sum1 = sum1+sum1_tmp
+      end if
+   end do
+end do
+
+! <U cv1, fld2>  (model-space dot product)
+call mpl%dot_prod(fld1,fld2,sum2)
+
+write(mpl%info,'(a7,a,e15.8,a,e15.8,a,e15.8)') '','SDL adjoint test: ', &
+ & sum1,' / ',sum2,' / rel. err. ',abs(sum1-sum2)/abs(sum1)
+call mpl%flush
+
+@:probe_out()
+
+end subroutine sdl_test_adjoint
+
+end module type_sdl
+

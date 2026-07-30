@@ -300,6 +300,7 @@ contains
    procedure :: compute_internal_normalization => nicas_cmp_compute_internal_normalization
    procedure :: compute_normalization => nicas_cmp_compute_normalization
    procedure :: randomize_normalization => nicas_cmp_randomize_normalization
+   procedure :: rebuild_convol => nicas_cmp_rebuild_convol
    procedure :: random_cv => nicas_cmp_random_cv
    procedure :: apply_horizontal_smoother => nicas_cmp_apply_horizontal_smoother
    procedure :: apply_sqrt => nicas_cmp_apply_sqrt
@@ -3749,22 +3750,22 @@ if (.not.nam%load_nicas_global) then
       ! Allocation
       allocate(rh_c0b(nicas_cmp%hor(il1s)%nc0b))
       allocate(rh_c1a(nicas_cmp%hor(il1s)%nc1a))
-      allocate(nicas_cmp%hor(il1)%rh_c1b(nicas_cmp%hor(il1s)%nc1b))
+      if (.not.allocated(nicas_cmp%hor(il1)%rh_c1b)) allocate(nicas_cmp%hor(il1)%rh_c1b(nicas_cmp%hor(il1s)%nc1b))
       if (.not.nicas_cmp%smoother) then
          allocate(rv_c0b(nicas_cmp%hor(il1s)%nc0b))
          allocate(rv_c1a(nicas_cmp%hor(il1s)%nc1a))
-         allocate(nicas_cmp%hor(il1)%rv_c1b(nicas_cmp%hor(il1s)%nc1b))
+         if (.not.allocated(nicas_cmp%hor(il1)%rv_c1b)) allocate(nicas_cmp%hor(il1)%rv_c1b(nicas_cmp%hor(il1s)%nc1b))
       end if
       if (nicas_cmp%anisotropic) then
          allocate(H11_c0b(nicas_cmp%hor(il1s)%nc0b))
          allocate(H11_c1a(nicas_cmp%hor(il1s)%nc1a))
-         allocate(nicas_cmp%hor(il1)%H11_c1b(nicas_cmp%hor(il1s)%nc1b))
+         if (.not.allocated(nicas_cmp%hor(il1)%H11_c1b)) allocate(nicas_cmp%hor(il1)%H11_c1b(nicas_cmp%hor(il1s)%nc1b))
          allocate(H22_c0b(nicas_cmp%hor(il1s)%nc0b))
          allocate(H22_c1a(nicas_cmp%hor(il1s)%nc1a))
-         allocate(nicas_cmp%hor(il1)%H22_c1b(nicas_cmp%hor(il1s)%nc1b))
+         if (.not.allocated(nicas_cmp%hor(il1)%H22_c1b)) allocate(nicas_cmp%hor(il1)%H22_c1b(nicas_cmp%hor(il1s)%nc1b))
          allocate(H12_c0b(nicas_cmp%hor(il1s)%nc0b))
          allocate(H12_c1a(nicas_cmp%hor(il1s)%nc1a))
-         allocate(nicas_cmp%hor(il1)%H12_c1b(nicas_cmp%hor(il1s)%nc1b))
+         if (.not.allocated(nicas_cmp%hor(il1)%H12_c1b)) allocate(nicas_cmp%hor(il1)%H12_c1b(nicas_cmp%hor(il1s)%nc1b))
       end if
 
       ! Interpolate fields on convolution grid
@@ -3818,7 +3819,7 @@ if (.not.nam%load_nicas_global) then
    end do
 
    ! Allocation
-   allocate(nicas_cmp%ball(nicas_cmp%nl1,nicas_cmp%nsb))
+   if (.not.allocated(nicas_cmp%ball)) allocate(nicas_cmp%ball(nicas_cmp%nl1,nicas_cmp%nsb))
 
    ! Compute distances
    call nicas_cmp%compute_convol_distance(mpl,nam,geom)
@@ -3870,11 +3871,11 @@ do isu=1,nicas_cmp%nsu
 end do
 
 ! Allocation
-allocate(nicas_cmp%sc_to_s(nicas_cmp%nsc))
-allocate(nicas_cmp%sc_to_su(nicas_cmp%nsc))
+if (.not.allocated(nicas_cmp%sc_to_s)) allocate(nicas_cmp%sc_to_s(nicas_cmp%nsc))
+if (.not.allocated(nicas_cmp%sc_to_su)) allocate(nicas_cmp%sc_to_su(nicas_cmp%nsc))
 allocate(su_to_sc(nicas_cmp%nsu))
-allocate(nicas_cmp%sa_to_sc(nicas_cmp%nsa))
-allocate(nicas_cmp%sb_to_sc(nicas_cmp%nsb))
+if (.not.allocated(nicas_cmp%sa_to_sc)) allocate(nicas_cmp%sa_to_sc(nicas_cmp%nsa))
+if (.not.allocated(nicas_cmp%sb_to_sc)) allocate(nicas_cmp%sb_to_sc(nicas_cmp%nsb))
 
 ! Global-local conversion for halo C
 su_to_sc = mpl%msv%vali
@@ -4262,7 +4263,7 @@ if (.not.nam%load_nicas_global) then
    end do
 
    ! Allocation
-   allocate(nicas_cmp%inorm(nicas_cmp%nsa))
+   if (.not.allocated(nicas_cmp%inorm)) allocate(nicas_cmp%inorm(nicas_cmp%nsa))
 
    ! Compute normalization weights
    do isa=1,nicas_cmp%nsa
@@ -4283,7 +4284,7 @@ if (.not.nam%load_nicas_global) then
 end if
 
 ! Allocation
-allocate(nicas_cmp%inorm_sb(nicas_cmp%nsb))
+if (.not.allocated(nicas_cmp%inorm_sb)) allocate(nicas_cmp%inorm_sb(nicas_cmp%nsb))
 
 ! Halo extension from zone A to universe
 call nicas_cmp%com_s_AB%ext(mpl,nicas_cmp%inorm,nicas_cmp%inorm_sb)
@@ -4486,7 +4487,7 @@ do isb=1,nicas_cmp%nsb
 end do
 
 ! Allocation
-allocate(nicas_cmp%norm(geom%nc0a,nicas_cmp%nl0))
+if (.not.allocated(nicas_cmp%norm)) allocate(nicas_cmp%norm(geom%nc0a,nicas_cmp%nl0))
 nicas_cmp%norm = mpl%msv%valr
 
 ! Compute normalization weights
@@ -4622,7 +4623,7 @@ type(cv_cmp_type) :: cv_cmp
 @:probe_in()
 
 ! Allocation
-allocate(nicas_cmp%norm(geom%nc0a,geom%nl0))
+if (.not.allocated(nicas_cmp%norm)) allocate(nicas_cmp%norm(geom%nc0a,geom%nl0))
 call cv_cmp%alloc(mpl,nicas_cmp%nsa)
 
 ! Initialization
@@ -5981,4 +5982,89 @@ end if
 
 end function nicas_cmp_s_to_su
 
+
+!----------------------------------------------------------------------
+! Subroutine: nicas_cmp_rebuild_convol
+!> Recompute convolution + normalization for this component, REUSING the
+!> existing subgrid (compute_vertical / compute_horizontal NOT called).
+!> Mirrors the convolution+normalization tail of nicas_cmp_compute_parameters.
+!----------------------------------------------------------------------
+subroutine nicas_cmp_rebuild_convol(nicas_cmp,mpl,rng,nam,geom)
+
+implicit none
+
+! Passed variables
+class(nicas_cmp_type),intent(inout) :: nicas_cmp !< NICAS component (this band)
+type(mpl_type),intent(inout) :: mpl              !< MPI data
+type(rng_type),intent(inout) :: rng              !< Random number generator
+type(nam_type),intent(in) :: nam                 !< Namelist
+type(geom_type),intent(in) :: geom               !< Geometry
+
+! Local variable
+integer :: il1
+
+! Set name
+@:set_name(nicas_cmp_rebuild_convol)
+
+! Probe in
+@:probe_in()
+
+! Force normalization recompute (length scales changed)
+nicas_cmp%compute_norm = .true.
+
+! Reset the convolution operator and its halo-C communication before rebuild.
+! These are method-allocated (linop / com) and their alloc routines are NOT
+! dealloc-safe, so they must be freed explicitly. The subgrid (sampling Sc1/Sc2,
+! interpolation, halo A/B) and all bare arrays are preserved/overwritten in
+! place (the latter via the if(.not.allocated) guards in compute_convol).
+! steps(:) are an optional recording operator, unused by apply_sqrt, so they
+! are intentionally left untouched.
+! Method-allocated objects (linop / com): freed via their dealloc methods.
+call nicas_cmp%c%dealloc
+call nicas_cmp%com_s_AC%dealloc
+
+! Convolution arrays. The convolution halo C (Sc) GROWS for coarser bands, so
+! these must be deallocated (not kept) and reallocated at this band's size by
+! compute_convol. The subgrid (sampling Sc1/Sc2, interpolation, halo A/B,
+! universe) and the cmat fields (copy_cmat) are preserved.
+if (allocated(nicas_cmp%hor)) then
+   do il1=1,size(nicas_cmp%hor)
+      if (allocated(nicas_cmp%hor(il1)%rh_c1b))  deallocate(nicas_cmp%hor(il1)%rh_c1b)
+      if (allocated(nicas_cmp%hor(il1)%rv_c1b))  deallocate(nicas_cmp%hor(il1)%rv_c1b)
+      if (allocated(nicas_cmp%hor(il1)%H11_c1b)) deallocate(nicas_cmp%hor(il1)%H11_c1b)
+      if (allocated(nicas_cmp%hor(il1)%H22_c1b)) deallocate(nicas_cmp%hor(il1)%H22_c1b)
+      if (allocated(nicas_cmp%hor(il1)%H12_c1b)) deallocate(nicas_cmp%hor(il1)%H12_c1b)
+   end do
+end if
+if (allocated(nicas_cmp%sc_to_s))       deallocate(nicas_cmp%sc_to_s)
+if (allocated(nicas_cmp%sc_to_su))      deallocate(nicas_cmp%sc_to_su)
+if (allocated(nicas_cmp%sa_to_sc))      deallocate(nicas_cmp%sa_to_sc)
+if (allocated(nicas_cmp%sb_to_sc))      deallocate(nicas_cmp%sb_to_sc)
+if (allocated(nicas_cmp%smoother_norm)) deallocate(nicas_cmp%smoother_norm)
+
+! Normalization arrays (recomputed with this band's convolution).
+if (allocated(nicas_cmp%inorm))    deallocate(nicas_cmp%inorm)
+if (allocated(nicas_cmp%inorm_sb)) deallocate(nicas_cmp%inorm_sb)
+if (allocated(nicas_cmp%norm))     deallocate(nicas_cmp%norm)
+
+! Recompute convolution on the existing subgrid (uses the rh/rv just copied in
+! via copy_cmat; sampling Sc1/Sc2 and interpolation are reused)
+call nicas_cmp%compute_convol(mpl,nam,geom)
+
+! Recompute normalization (mirror of compute_parameters tail)
+call nicas_cmp%compute_internal_normalization(mpl,nam)
+if (nicas_cmp%compute_norm) then
+   if (nam%norm_rand_size>1) then
+      call nicas_cmp%randomize_normalization(mpl,rng,nam,geom)
+   else
+      call nicas_cmp%compute_normalization(mpl,geom)
+   end if
+end if
+
+! Probe out
+@:probe_out()
+
+end subroutine nicas_cmp_rebuild_convol
+
 end module type_nicas_cmp
+

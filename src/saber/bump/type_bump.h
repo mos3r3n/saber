@@ -48,6 +48,13 @@ extern "C" {
                                  const atlas::field::FieldSetImpl *, const int &);
   void bump_apply_nicas_sqrt_ad_f90(const int &, const atlas::field::FieldSetImpl *,
                                     const atlas::field::FieldImpl *, const int &);
+  void bump_apply_sdl_sqrt_f90(const int &, const atlas::field::FieldImpl *,
+                               const atlas::field::FieldSetImpl *, const int &);
+  void bump_apply_sdl_sqrt_ad_f90(const int &, const atlas::field::FieldSetImpl *,
+                                  const atlas::field::FieldImpl *, const int &);
+  void bump_apply_sdl_bens_f90(const int &, const atlas::field::FieldSetImpl *);
+  void bump_add_member_band_f90(const int &, const atlas::field::FieldSetImpl *,
+                                const int &, const int &);
   void bump_randomize_f90(const int &, const atlas::field::FieldSetImpl *);
   void bump_psichi_to_uv_f90(const int &, const atlas::field::FieldSetImpl *);
   void bump_psichi_to_uv_ad_f90(const int &, const atlas::field::FieldSetImpl *);

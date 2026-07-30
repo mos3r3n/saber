@@ -35,6 +35,11 @@ class NICASParameters : public SaberBlockParametersBase {
  public:
   oops::OptionalParameter<BUMPParameters> readParams{"read", this};
   oops::OptionalParameter<BUMPParameters> calibrationParams{"calibration", this};
+  /// Cross-scale scale-dependent localization: number of wave bands.
+  /// >0 activates SDL. The ensemble (configured at the covariance level)
+  /// must list nband*ne members, ordered band-major (all band-1 members,
+  /// then all band-2 members, ...), shortest band first.
+  oops::Parameter<int> sdlBands{"scale-dependent localization bands", 0, this};
 
   oops::Variables mandatoryActiveVars() const override {return oops::Variables();}
 };
@@ -85,6 +90,8 @@ class NICAS : public SaberCentralBlockBase {
   BUMPParameters bumpParams_;
   std::unique_ptr<BUMP> bump_;
   size_t memberIndex_;
+  size_t nband_ = 0;
+  bool sdlActive_ = false;
 };
 
 // -----------------------------------------------------------------------------

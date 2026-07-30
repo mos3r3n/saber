@@ -42,6 +42,10 @@ NICAS::NICAS(const oops::GeometryData & geometryData,
   // Read input ATLAS files
   bump_->readAtlasFiles();
 
+  // Scale-dependent localization configuration
+  nband_ = static_cast<size_t>(params.sdlBands.value());
+  sdlActive_ = (nband_ > 1);
+
   oops::Log::trace() << classname() << "::NICAS done" << std::endl;
 }
 
@@ -65,7 +69,11 @@ void NICAS::randomize(oops::FieldSet3D & fset) const {
 
 void NICAS::multiply(oops::FieldSet3D & fset) const {
   oops::Log::trace() << classname() << "::multiply starting" << std::endl;
-  bump_->multiplyNicas(fset);
+  if (sdlActive_) {
+    bump_->multiplyNicasBens(fset);
+  } else {
+    bump_->multiplyNicas(fset);
+  }
   oops::Log::trace() << classname() << "::multiply done" << std::endl;
 }
 
@@ -101,7 +109,11 @@ void NICAS::read() {
 
 void NICAS::directCalibration(const oops::FieldSets & fsetEns) {
   oops::Log::trace() << classname() << "::directCalibration starting" << std::endl;
-  bump_->addEnsemble(fsetEns);
+  if (sdlActive_) {
+    bump_->addEnsembleSdl(fsetEns, nband_);
+  } else {
+    bump_->addEnsemble(fsetEns);
+  }
   bump_->runDrivers();
   oops::Log::trace() << classname() << "::directCalibration done" << std::endl;
 }
@@ -110,6 +122,11 @@ void NICAS::directCalibration(const oops::FieldSets & fsetEns) {
 
 void NICAS::iterativeCalibrationInit() {
   oops::Log::trace() << classname() << "::iterativeCalibrationInit starting" << std::endl;
+  if (sdlActive_) {
+    oops::Log::info() << "NICAS: iterative ensemble loading is not supported with "
+      "scale-dependent localization (members must be resident)" << std::endl;
+    std::abort();
+  }
   memberIndex_ = 0;
   oops::Log::trace() << classname() << "::iterativeCalibrationInit done" << std::endl;
 }
@@ -146,7 +163,11 @@ void NICAS::multiplySqrt(const atlas::Field & cv,
                          oops::FieldSet3D & fset,
                          const size_t & offset) const {
   oops::Log::trace() << classname() << "::multiplySqrt starting" << std::endl;
-  bump_->multiplyNicasSqrt(cv, fset, offset);
+  if (sdlActive_) {
+    bump_->multiplySdlSqrt(cv, fset, offset);
+  } else {
+    bump_->multiplyNicasSqrt(cv, fset, offset);
+  }
   oops::Log::trace() << classname() << "::multiplySqrt done" << std::endl;
 }
 
@@ -156,7 +177,11 @@ void NICAS::multiplySqrtAD(const oops::FieldSet3D & fset,
                            atlas::Field & cv,
                            const size_t & offset) const {
   oops::Log::trace() << classname() << "::multiplySqrtAD starting" << std::endl;
-  bump_->multiplyNicasSqrtAd(fset, cv, offset);
+  if (sdlActive_) {
+    bump_->multiplySdlSqrtAd(fset, cv, offset);
+  } else {
+    bump_->multiplyNicasSqrtAd(fset, cv, offset);
+  }
   oops::Log::trace() << classname() << "::multiplySqrtAD done" << std::endl;
 }
 
@@ -206,6 +231,7 @@ void NICAS::print(std::ostream & os) const {
 }
 
 // -----------------------------------------------------------------------------
+
 
 }  // namespace bump
 }  // namespace saber
