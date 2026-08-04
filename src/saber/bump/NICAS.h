@@ -35,6 +35,7 @@ class NICASParameters : public SaberBlockParametersBase {
  public:
   oops::OptionalParameter<BUMPParameters> readParams{"read", this};
   oops::OptionalParameter<BUMPParameters> calibrationParams{"calibration", this};
+  oops::Parameter<int> sdlBands{"scale-dependent localization bands", 0, this};
 
   oops::Variables mandatoryActiveVars() const override {return oops::Variables();}
 };
@@ -80,6 +81,8 @@ class NICAS : public SaberCentralBlockBase {
   oops::Variables activeVars_;
   BUMPParameters bumpParams_;
   std::unique_ptr<BUMP> bump_;
+  size_t nband_ = 0;
+  bool sdlActive_ = false;
   size_t memberIndex_;
 };
 

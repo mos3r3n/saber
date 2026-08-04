@@ -186,6 +186,7 @@ type nam_type
    real(kind_real) :: filter_resol_eff_min                    !< Minimum effective resolution for the NICAS filter
    character(len=1024) :: nicas_draw_type                     !< NICAS draw type ('random' or 'octahedral')
    logical :: forced_radii                                    !< Force specific support radii
+   logical :: sdl_cross_scale = .true.                        !< SDL: retain cross-scale correlations (shared control field). .false. => block-diagonal (per-band control field)
    real(kind_real),allocatable :: rh(:,:)                     !< Forced horizontal support radius [in meters]
    real(kind_real),allocatable :: rv(:,:)                     !< Forced vertical support radius
    real(kind_real),allocatable :: loc_wgt_sqrt(:,:)           !< Weights square-root for the 'block_weighted' strategy
@@ -533,7 +534,10 @@ if (conf%get('model',section)) then
                          if (nam%group_index(iv)==0) then
                             nam%group_index(iv) = iconf
                          else
-                            call mpl%abort('${subr}$','variable '//trim(nam%variables(iv))//'is present it distinct groups')
+                            ! SDL: same variables intentionally duplicated across band-groups.
+                            ! Keep the first group assignment and warn instead of aborting.
+                            call mpl%warning('${subr}$','variable '//trim(nam%variables(iv))// &
+ & ' is present in several groups (kept in first group; expected for SDL bands)')
                          end if
                       end if
                   end do
@@ -834,6 +838,8 @@ if (conf%get('nicas',section)) then
    call nam%get(section,'filter min effective resolution',nam%filter_resol_eff_min)
    call nam%get(section,'grid type',nam%nicas_draw_type)
    call nam%get(section,'explicit length-scales',nam%forced_radii)
+   nam%sdl_cross_scale = .true.   ! default on (getter leaves val untouched if key absent)
+   call nam%get(section,'cross-scale correlation',nam%sdl_cross_scale)
    call nam%get(mpl,section,'horizontal length-scale',nam%rh,one/req)
    call nam%get(mpl,section,'vertical length-scale',nam%rv)
    if (section%get('common localization weights',confs)) then

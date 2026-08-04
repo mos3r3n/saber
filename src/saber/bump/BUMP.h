@@ -79,6 +79,10 @@ class BUMP {
   size_t getCvSize() const;
   void randomCv(atlas::Field &, const size_t &) const;
   void multiplyNicasSqrt(const atlas::Field &, oops::FieldSet3D &, const size_t &) const;
+  void addEnsembleSdl(const oops::FieldSets &, const size_t &);
+  void setSdlBands(const size_t &);
+  void multiplySdlSqrt(const atlas::Field &, oops::FieldSet3D &, const size_t &) const;
+  void multiplySdlSqrtAd(const oops::FieldSet3D &, atlas::Field &, const size_t &) const;
   void multiplyNicasSqrtAd(const oops::FieldSet3D &, atlas::Field &, const size_t &) const;
 
  private:

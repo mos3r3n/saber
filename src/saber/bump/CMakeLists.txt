@@ -65,6 +65,7 @@ if( ENABLE_BUMP )
     type_msv.fypp
     type_nam.fypp
     type_nicas.fypp
+    type_sdl.fypp
     type_nicas_blk.fypp
     type_nicas_cmp.fypp
     type_rng.fypp

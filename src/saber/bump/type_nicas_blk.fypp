@@ -64,6 +64,8 @@ contains
    procedure :: apply_filter => nicas_blk_apply_filter
    procedure :: apply_sqrt => nicas_blk_apply_sqrt
    procedure :: apply_sqrt_ad => nicas_blk_apply_sqrt_ad
+   procedure :: clone_from => nicas_blk_clone_from
+   procedure :: rebuild_convol => nicas_blk_rebuild_convol
    procedure :: test_adjoint => nicas_blk_test_adjoint
    procedure :: test_normalization => nicas_blk_test_normalization
    procedure :: test_dirac => nicas_blk_test_dirac
@@ -1091,18 +1093,18 @@ do icmp=1,nicas_blk%ncmp
    end if
 
    ! Allocation
-   allocate(nicas_blk%cmp(icmp)%vlev(nicas_blk%cmp(icmp)%nl0))
-   allocate(nicas_blk%cmp(icmp)%a(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
-   allocate(nicas_blk%cmp(icmp)%rh(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
+   if (.not.allocated(nicas_blk%cmp(icmp)%vlev)) allocate(nicas_blk%cmp(icmp)%vlev(nicas_blk%cmp(icmp)%nl0))
+   if (.not.allocated(nicas_blk%cmp(icmp)%a)) allocate(nicas_blk%cmp(icmp)%a(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
+   if (.not.allocated(nicas_blk%cmp(icmp)%rh)) allocate(nicas_blk%cmp(icmp)%rh(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
    if (nicas_blk%cmp(icmp)%anisotropic) then
-      allocate(nicas_blk%cmp(icmp)%H11(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
-      allocate(nicas_blk%cmp(icmp)%H22(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
-      allocate(nicas_blk%cmp(icmp)%H12(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
+      if (.not.allocated(nicas_blk%cmp(icmp)%H11)) allocate(nicas_blk%cmp(icmp)%H11(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
+      if (.not.allocated(nicas_blk%cmp(icmp)%H22)) allocate(nicas_blk%cmp(icmp)%H22(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
+      if (.not.allocated(nicas_blk%cmp(icmp)%H12)) allocate(nicas_blk%cmp(icmp)%H12(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
    end if
-   allocate(nicas_blk%cmp(icmp)%rv(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
-   allocate(nicas_blk%cmp(icmp)%as(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
-   allocate(nicas_blk%cmp(icmp)%rhs(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
-   allocate(nicas_blk%cmp(icmp)%rvs(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
+   if (.not.allocated(nicas_blk%cmp(icmp)%rv)) allocate(nicas_blk%cmp(icmp)%rv(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
+   if (.not.allocated(nicas_blk%cmp(icmp)%as)) allocate(nicas_blk%cmp(icmp)%as(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
+   if (.not.allocated(nicas_blk%cmp(icmp)%rhs)) allocate(nicas_blk%cmp(icmp)%rhs(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
+   if (.not.allocated(nicas_blk%cmp(icmp)%rvs)) allocate(nicas_blk%cmp(icmp)%rvs(geom%nc0a,nicas_blk%cmp(icmp)%nl0))
 
    ! Initialization
    nicas_blk%cmp(icmp)%a = zero
@@ -1612,5 +1614,79 @@ end associate
 @:probe_out()
 
 end subroutine nicas_blk_test_dirac
+
+
+! -----------------------------------------------------------------------------
+! Subroutine: nicas_blk_clone_from
+!> Deep-copy a fully built NICAS block (subgrid + interpolation + convolution
+!> + normalization) into this block via serialize/deserialize, so both blocks
+!> share the subgrid and one control block is valid for both (SDL).
+!----------------------------------------------------------------------
+subroutine nicas_blk_clone_from(nicas_blk,mpl,src)
+
+implicit none
+
+! Passed variables
+class(nicas_blk_type),intent(inout) :: nicas_blk !< NICAS block (destination)
+type(mpl_type),intent(inout) :: mpl              !< MPI data
+type(nicas_blk_type),intent(in) :: src           !< Source block
+
+! Set name
+@:set_name(nicas_blk_clone_from)
+
+! Probe in
+@:probe_in()
+
+! Full deep copy of the source block. Every component in the nicas_blk /
+! nicas_cmp / hor / com / linop chain is allocatable (no pointers), so Fortran
+! intrinsic assignment recursively deep-copies all of them, including the
+! build-time halo comms and interpolators (hor%com_c0_AB, hor%com_c1_AB,
+! hor%interp_c0b_to_c1a and the c0b/c1a halo sizes) that compute_convol needs.
+! rebuild_convol then recomputes only the rh/rv-dependent convolution and
+! normalization. select type keeps the assignment non-polymorphic (matches the
+! reference SDL implementation).
+select type (nicas_blk)
+type is (nicas_blk_type)
+   nicas_blk = src
+end select
+
+! Probe out
+@:probe_out()
+
+end subroutine nicas_blk_clone_from
+
+! -----------------------------------------------------------------------------
+! Subroutine: nicas_blk_rebuild_convol
+!> After clone_from + copy_cmat (new rh/rv), recompute ONLY convolution +
+!> normalization per component on the shared subgrid (SDL).
+!----------------------------------------------------------------------
+subroutine nicas_blk_rebuild_convol(nicas_blk,mpl,rng,nam,geom)
+
+implicit none
+
+! Passed variables
+class(nicas_blk_type),intent(inout) :: nicas_blk !< NICAS block (this band)
+type(mpl_type),intent(inout) :: mpl              !< MPI data
+type(rng_type),intent(inout) :: rng              !< Random number generator
+type(nam_type),intent(in) :: nam                 !< Namelist
+type(geom_type),intent(in) :: geom               !< Geometry
+
+! Local variable
+integer :: icmp
+
+! Set name
+@:set_name(nicas_blk_rebuild_convol)
+
+! Probe in
+@:probe_in()
+
+do icmp=1,nicas_blk%ncmp
+   call nicas_blk%cmp(icmp)%rebuild_convol(mpl,rng,nam,geom)
+end do
+
+! Probe out
+@:probe_out()
+
+end subroutine nicas_blk_rebuild_convol
 
 end module type_nicas_blk

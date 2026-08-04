@@ -298,6 +298,7 @@ contains
    procedure :: compute_vertical => nicas_cmp_compute_vertical
    procedure :: compute_horizontal => nicas_cmp_compute_horizontal
    procedure :: compute_convol => nicas_cmp_compute_convol
+   procedure :: rebuild_convol => nicas_cmp_rebuild_convol
    procedure :: compute_convol_distance => nicas_cmp_compute_convol_distance
    procedure :: compute_convol_weights => nicas_cmp_compute_convol_weights
    procedure :: compute_internal_normalization => nicas_cmp_compute_internal_normalization
@@ -6008,5 +6009,69 @@ end if
 @:probe_out()
 
 end function nicas_cmp_s_to_su
+
+
+! -----------------------------------------------------------------------------
+! Subroutine: nicas_cmp_rebuild_convol
+!> Recompute ONLY the convolution + normalization on an already-built (cloned)
+!> subgrid, using this band's rh/rv (set by copy_cmat). Used for SDL bands 2..N,
+!> which share band 1's subgrid but need their own localization reach.
+! -----------------------------------------------------------------------------
+subroutine nicas_cmp_rebuild_convol(nicas_cmp,mpl,rng,nam,geom)
+
+implicit none
+
+! Passed variables
+class(nicas_cmp_type),intent(inout) :: nicas_cmp !< NICAS component
+type(mpl_type),intent(inout) :: mpl              !< MPI data
+type(rng_type),intent(inout) :: rng              !< Random number generator
+type(nam_type),intent(in) :: nam                 !< Namelist
+type(geom_type),intent(in) :: geom               !< Geometry
+
+! Set name
+@:set_name(nicas_cmp_rebuild_convol)
+
+! Probe in
+@:probe_in()
+
+! Free the convolution + normalization state copied from band 1 so that
+! compute_convol rebuilds it at THIS band's length scale (the convolution halo
+! grows for coarser bands). Preserved: the subgrid (Sc1/Sc2 sampling,
+! interpolation, halo A/B, universe, hor) and the cmat fields (copy_cmat).
+! Note: hor%*_c1b and ball are temporaries local to compute_convol, so they are
+! not allocated here between calls and must not be freed.
+
+! Method objects (linop / com) rebuilt by compute_convol
+call nicas_cmp%c%dealloc
+call nicas_cmp%com_s_AC%dealloc
+
+! Persistent convolution arrays (survive compute_convol; freed so they realloc
+! at this band's nsc/nsa/nsb sizes)
+if (allocated(nicas_cmp%sc_to_s))  deallocate(nicas_cmp%sc_to_s)
+if (allocated(nicas_cmp%sc_to_su)) deallocate(nicas_cmp%sc_to_su)
+if (allocated(nicas_cmp%sa_to_sc)) deallocate(nicas_cmp%sa_to_sc)
+if (allocated(nicas_cmp%sb_to_sc)) deallocate(nicas_cmp%sb_to_sc)
+
+! Normalization arrays (recomputed with this band's convolution)
+if (allocated(nicas_cmp%inorm))    deallocate(nicas_cmp%inorm)
+if (allocated(nicas_cmp%inorm_sb)) deallocate(nicas_cmp%inorm_sb)
+if (allocated(nicas_cmp%norm))     deallocate(nicas_cmp%norm)
+
+! Recompute convolution on the existing subgrid, then normalization (mirrors the
+! sequence in nicas_cmp_compute_parameters)
+call nicas_cmp%compute_convol(mpl,nam,geom)
+call nicas_cmp%compute_internal_normalization(mpl,nam)
+if (nicas_cmp%compute_norm) then
+   if (nam%norm_rand_size>1) then
+      call nicas_cmp%randomize_normalization(mpl,rng,nam,geom)
+   else
+      call nicas_cmp%compute_normalization(mpl,geom)
+   end if
+end if
+
+! Probe out
+@:probe_out()
+
+end subroutine nicas_cmp_rebuild_convol
 
 end module type_nicas_cmp

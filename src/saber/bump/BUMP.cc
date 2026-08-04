@@ -740,5 +740,92 @@ eckit::LocalConfiguration BUMP::getFileConf(const eckit::mpi::Comm & comm,
 
 // -----------------------------------------------------------------------------
 
+// -----------------------------------------------------------------------------
+
+void BUMP::addEnsembleSdl(const oops::FieldSets & fsetEns,
+                          const size_t & nband) {
+  oops::Log::trace() << classname() << "::addEnsembleSdl starting" << std::endl;
+
+  // The ensemble is configured band-major: nband*ne members, all band-1
+  // members first, then all band-2 members, ... (shortest band first).
+  const size_t total = fsetEns.ens_size();
+  if (nband == 0 || total % nband != 0) {
+    oops::Log::info() << "BUMP::addEnsembleSdl: ensemble size " << total
+      << " not divisible by number of bands " << nband << std::endl;
+    std::abort();
+  }
+  const size_t ne = total / nband;
+
+  for (size_t jb = 0; jb < nband; ++jb) {
+    oops::Log::info() << "Info     :"
+      << " +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++"
+      << std::endl;
+    oops::Log::info() << "Info     : +++ Add members of SDL band " << (jb+1)
+      << " / " << nband << std::endl;
+    for (size_t ie = 0; ie < ne; ++ie) {
+      const size_t idx = jb*ne + ie;
+      if (fsetEns[idx].getGridUid() != gridUid_) {
+        oops::Log::info() << "BUMP::addEnsembleSdl: wrong grid UID" << std::endl;
+        std::abort();
+      }
+      oops::Log::info() << "Info     :        Member " << ie+1 << " / " << ne
+        << std::endl;
+      for (size_t jgrid = 0; jgrid < keyBUMP_.size(); ++jgrid) {
+        bump_add_member_band_f90(keyBUMP_[jgrid], fsetEns[idx].fieldSet().get(),
+                                 ie+1, jb+1);
+      }
+    }
+  }
+
+  oops::Log::trace() << classname() << "::addEnsembleSdl done" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+void BUMP::multiplySdlSqrt(const atlas::Field & cv,
+                           oops::FieldSet3D & fset,
+                           const size_t & offset) const {
+  oops::Log::trace() << classname() << "::multiplySdlSqrt starting" << std::endl;
+
+  int index = offset;
+  for (unsigned int jgrid = 0; jgrid < keyBUMP_.size(); ++jgrid) {
+    bump_apply_sdl_sqrt_f90(keyBUMP_[jgrid], cv.get(), fset.get(), index);
+    int nTmp;
+    bump_get_cv_size_f90(keyBUMP_[jgrid], nTmp);
+    index += nTmp;
+  }
+
+  oops::Log::trace() << classname() << "::multiplySdlSqrt done" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+void BUMP::multiplySdlSqrtAd(const oops::FieldSet3D & fset,
+                             atlas::Field & cv,
+                             const size_t & offset) const {
+  oops::Log::trace() << classname() << "::multiplySdlSqrtAd starting" << std::endl;
+
+  int index = offset;
+  for (unsigned int jgrid = 0; jgrid < keyBUMP_.size(); ++jgrid) {
+    bump_apply_sdl_sqrt_ad_f90(keyBUMP_[jgrid], fset.get(), cv.get(), index);
+    int nTmp;
+    bump_get_cv_size_f90(keyBUMP_[jgrid], nTmp);
+    index += nTmp;
+  }
+
+  oops::Log::trace() << classname() << "::multiplySdlSqrtAd done" << std::endl;
+}
+
+
+// -----------------------------------------------------------------------------
+
+void BUMP::setSdlBands(const size_t & nband) {
+  for (size_t jgrid = 0; jgrid < keyBUMP_.size(); ++jgrid) {
+    const int nb = static_cast<int>(nband);
+    bump_set_sdl_bands_f90(keyBUMP_[jgrid], nb);
+  }
+}
+
+
 }  // namespace bump
 }  // namespace saber

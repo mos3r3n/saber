@@ -27,6 +27,7 @@ use type_mom, only: mom_type
 use type_mpl, only: mpl_type
 use type_nam, only: nam_type
 use type_nicas, only: nicas_type
+use type_sdl, only: sdl_type
 @:use_probe()
 use type_rng, only: rng_type
 use type_samp, only: samp_type
@@ -48,6 +49,8 @@ type bump_type
    type(mpl_type) :: mpl     !< MPI data
    type(nam_type) :: nam     !< Namelist
    type(nicas_type) :: nicas !< NICAS data
+   type(sdl_type) :: sdl     !< Scale-dependent localization (cross-scale)
+   logical :: sdl_active = .false. !< SDL active flag
    type(rng_type) :: rng     !< Random number generator
    type(samp_type) :: samp   !< Sampling
    type(var_type) :: var     !< Variance
@@ -76,6 +79,11 @@ contains
    procedure :: random_cv => bump_random_cv
    procedure :: apply_nicas_sqrt => bump_apply_nicas_sqrt
    procedure :: apply_nicas_sqrt_ad => bump_apply_nicas_sqrt_ad
+   procedure :: apply_sdl_sqrt => bump_apply_sdl_sqrt
+   procedure :: apply_sdl_sqrt_ad => bump_apply_sdl_sqrt_ad
+   procedure :: apply_sdl_bens => bump_apply_sdl_bens
+   procedure :: add_member_band => bump_add_member_band
+   procedure :: set_sdl_bands => bump_set_sdl_bands
    procedure :: psichi_to_uv => bump_psichi_to_uv
    procedure :: psichi_to_uv_ad => bump_psichi_to_uv_ad
    procedure :: get_parameter => bump_get_parameter
@@ -687,14 +695,25 @@ if (bump%cmat%allocated) then
    end if
 end if
 
-if (bump%nam%new_nicas.or.bump%nam%load_nicas_global) then
+if (bump%sdl_active) then
+   ! Run SDL driver (scale-dependent localization with cross-scale terms)
+   write(bump%mpl%info,'(a)') '-------------------------------------------------------------------'
+   call bump%mpl%flush
+   write(bump%mpl%info,'(a)') '--- Run SDL driver'
+   call bump%mpl%flush
+   call bump%sdl%setup(bump%mpl,bump%rng,bump%nam,bump%geom,bump%cmat)
+   ! Adjoint test needs the band ensembles; skip in ensemble-free generation
+   if (allocated(bump%sdl%ens)) call bump%sdl%test_adjoint(bump%mpl,bump%rng,bump%nam,bump%geom)
+end if
+
+if ((bump%nam%new_nicas.or.bump%nam%load_nicas_global).and.(.not.bump%sdl_active)) then
    ! Run NICAS driver
    write(bump%mpl%info,'(a)') '-------------------------------------------------------------------'
    call bump%mpl%flush
    write(bump%mpl%info,'(a)') '--- Run NICAS driver'
    call bump%mpl%flush
    call bump%nicas%run_nicas(bump%mpl,bump%rng,bump%nam,bump%geom,bump%cmat)
-elseif (bump%nam%load_nicas_local) then
+elseif (bump%nam%load_nicas_local.and.(.not.bump%sdl_active)) then
    ! Read local NICAS parameters
    write(bump%mpl%info,'(a)') '-------------------------------------------------------------------'
    call bump%mpl%flush
@@ -1187,10 +1206,14 @@ type(cv_type) :: cv
 @:probe_in()
 
 ! Allocate control variable
-call bump%nicas%alloc_cv(bump%mpl,bump%nam,bump%geom,cv,getsizeonly=.true.)
-
-! Copy size
-n = cv%n
+if (bump%sdl_active) then
+   ! SDL control-vector size
+   call bump%sdl%get_cv_size(bump%mpl,bump%nam,bump%geom,n)
+else
+   call bump%nicas%alloc_cv(bump%mpl,bump%nam,bump%geom,cv,getsizeonly=.true.)
+   ! Copy size
+   n = cv%n
+end if
 
 ! Probe out
 @:probe_out()
@@ -2146,5 +2169,222 @@ bump%dummy_logical = .false.
 @:probe_out()
 
 end subroutine bump_dummy_final
+
+
+! -----------------------------------------------------------------------------
+subroutine bump_add_member_band(bump,fieldset,ie,iband)
+
+implicit none
+
+! Passed variables
+class(bump_type),intent(inout) :: bump     !< BUMP
+type(fieldset_type),intent(in) :: fieldset !< Fieldset
+integer,intent(in) :: ie                   !< Member index
+integer,intent(in) :: iband                !< Band index
+
+! Local variables
+integer :: ne,nsub
+
+! Set name
+@:set_name(bump_add_member_band)
+
+! Get instance
+@:get_instance(bump)
+
+! Probe in
+@:probe_in()
+
+! Per-band member count (ensemble is band-major: nband*ne total members)
+ne = bump%nam%ens_ne/bump%nam%ng
+nsub = bump%nam%ens_nsub
+
+! Lazy allocation of the band ensemble container and this band's ensemble
+if (.not.allocated(bump%sdl%ens)) then
+   bump%sdl%nband = bump%nam%ng
+   bump%sdl%ne = ne
+   allocate(bump%sdl%ens(bump%nam%ng))
+   bump%sdl%ens(:)%loaded = .false.   ! ens_type%loaded has no default init
+end if
+bump%sdl_active = .true.
+if (.not.bump%sdl%ens(iband)%loaded) call bump%sdl%ens(iband)%alloc(ne,nsub)
+bump%sdl%ens(iband)%loaded = .true.
+
+! Pass fields (band ensembles on the main geometry)
+call bump%sdl%ens(iband)%mem(ie)%init(bump%mpl,fieldset,bump%geom%gmask_mga, &
+ & bump%nam%variables(1:bump%nam%nv),bump%nam%ilev2d,bump%nam%var2d,pass=.true.)
+
+! Print norm
+call bump%mpl%flush
+call bump%sdl%ens(iband)%mem(ie)%print(bump%mpl,bump%geom%owned_mga)
+
+! Probe out
+@:probe_out()
+
+end subroutine bump_add_member_band
+
+! -----------------------------------------------------------------------------
+subroutine bump_apply_sdl_sqrt(bump,acv,fieldset,offset)
+
+implicit none
+
+! Passed variables
+class(bump_type),intent(inout) :: bump        !< BUMP
+type(atlas_field),intent(in) :: acv           !< ATLAS field control vector
+type(fieldset_type),intent(inout) :: fieldset !< Fieldset
+integer,intent(in) :: offset                  !< Control vector offset
+
+! Local variable
+integer :: ic0a,il0,iv
+real(kind_real) :: fld_c0a(bump%geom%nc0a,bump%geom%nl0,bump%nam%nv)
+type(cv_type) :: cv
+
+! Set name
+@:set_name(bump_apply_sdl_sqrt)
+
+! Get instance
+@:get_instance(bump)
+
+! Probe in
+@:probe_in()
+
+! Allocation (ne blocks, band-1 layout)
+call bump%sdl%alloc_cv(bump%mpl,bump%nam,bump%geom,cv)
+
+! Unpack control variable
+call cv%unpack(acv,offset)
+
+! Apply SDL square-root
+call bump%sdl%apply_sqrt(bump%mpl,bump%nam,bump%geom,cv,fld_c0a)
+
+! Set missing unmasked values to zero
+do iv=1,bump%nam%nv
+   do il0=1,bump%geom%nl0
+      do ic0a=1,bump%geom%nc0a
+         if (bump%mpl%msv%is(fld_c0a(ic0a,il0,iv)).and.(.not.bump%geom%gmask_c0a(ic0a,il0))) fld_c0a(ic0a,il0,iv) = zero
+      end do
+   end do
+end do
+
+! Set fieldset metadata
+call fieldset%set_metadata(bump%mpl,bump%geom%gmask_mga,bump%nam%variables(1:bump%nam%nv),bump%nam%ilev2d,bump%nam%var2d)
+
+! Fortran array on subset Sc0 to fieldset
+call bump%geom%c0_to_fieldset(bump%mpl,bump%nam,fld_c0a,fieldset)
+
+! Probe out
+@:probe_out()
+
+end subroutine bump_apply_sdl_sqrt
+
+! -----------------------------------------------------------------------------
+subroutine bump_apply_sdl_sqrt_ad(bump,fieldset,acv,offset)
+
+implicit none
+
+! Passed variables
+class(bump_type),intent(inout) :: bump        !< BUMP
+type(fieldset_type),intent(inout) :: fieldset !< Fieldset
+type(atlas_field),intent(inout) :: acv        !< ATLAS field control vector
+integer,intent(in) :: offset                  !< Control vector offset
+
+! Local variables
+real(kind_real) :: fld_c0a(bump%geom%nc0a,bump%geom%nl0,bump%nam%nv)
+type(cv_type) :: cv
+
+! Set name
+@:set_name(bump_apply_sdl_sqrt_ad)
+
+! Get instance
+@:get_instance(bump)
+
+! Probe in
+@:probe_in()
+
+! Set fieldset metadata
+call fieldset%set_metadata(bump%mpl,bump%geom%gmask_mga,bump%nam%variables(1:bump%nam%nv),bump%nam%ilev2d,bump%nam%var2d)
+
+! Fieldset to Fortran on subset Sc0
+call bump%geom%fieldset_to_c0(bump%mpl,bump%nam,fieldset,fld_c0a)
+
+! Allocate cv (apply_sqrt_ad accumulates into it)
+call bump%sdl%alloc_cv(bump%mpl,bump%nam,bump%geom,cv)
+
+! Apply SDL square-root adjoint
+call bump%sdl%apply_sqrt_ad(bump%mpl,bump%nam,bump%geom,fld_c0a,cv)
+
+! Pack control variable
+call cv%pack(acv,offset)
+
+! Probe out
+@:probe_out()
+
+end subroutine bump_apply_sdl_sqrt_ad
+
+! -----------------------------------------------------------------------------
+subroutine bump_apply_sdl_bens(bump,fieldset)
+
+implicit none
+
+! Passed variables
+class(bump_type),intent(inout) :: bump        !< BUMP
+type(fieldset_type),intent(inout) :: fieldset !< Fieldset
+
+! Local variable
+real(kind_real) :: fld_c0a(bump%geom%nc0a,bump%geom%nl0,bump%nam%nv)
+
+! Set name
+@:set_name(bump_apply_sdl_bens)
+
+! Get instance
+@:get_instance(bump)
+
+! Probe in
+@:probe_in()
+
+! Set fieldset metadata
+call fieldset%set_metadata(bump%mpl,bump%geom%gmask_mga,bump%nam%variables(1:bump%nam%nv),bump%nam%ilev2d,bump%nam%var2d)
+
+! Fieldset to Fortran on subset Sc0
+call bump%geom%fieldset_to_c0(bump%mpl,bump%nam,fieldset,fld_c0a)
+
+! Apply full SDL localized covariance
+call bump%sdl%apply_bens(bump%mpl,bump%nam,bump%geom,fld_c0a)
+
+! Fortran array on subset Sc0 to fieldset
+call bump%geom%c0_to_fieldset(bump%mpl,bump%nam,fld_c0a,fieldset)
+
+! Probe out
+@:probe_out()
+
+end subroutine bump_apply_sdl_bens
+
+
+! -----------------------------------------------------------------------------
+! Subroutine: bump_set_sdl_bands
+!> Activate SDL from configuration (no ensemble needed, e.g. for NICAS
+!> generation runs): sets the band count and the active flag so run_drivers
+!> takes the SDL shared-subgrid build instead of the standard NICAS driver.
+! -----------------------------------------------------------------------------
+subroutine bump_set_sdl_bands(bump,nband)
+
+implicit none
+
+! Passed variables
+class(bump_type),intent(inout) :: bump !< BUMP
+integer,intent(in) :: nband            !< Number of SDL bands
+
+! Set name
+@:set_name(bump_set_sdl_bands)
+
+! Probe in
+@:probe_in()
+
+bump%sdl%nband = nband
+bump%sdl_active = (nband>0)
+
+! Probe out
+@:probe_out()
+
+end subroutine bump_set_sdl_bands
 
 end module type_bump

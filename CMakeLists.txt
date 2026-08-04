@@ -37,6 +37,8 @@ option( ENABLE_BUMP_INSTRUMENTATION "Enable BUMP instrumentation" OFF )
 option( ENABLE_QUENCH "Compile QUENCH and run QUENCH-based tests" ON )
 include( ${PROJECT_NAME}_compiler_flags )
 
+set( CMAKE_Fortran_FLAGS "${CMAKE_Fortran_FLAGS} -fcheck=all -fbacktrace -g -O0" )
+
 ## Dependencies
 # Required
 if( ENABLE_QUENCH )
@@ -50,9 +52,9 @@ find_package( NetCDF REQUIRED COMPONENTS C Fortran )
 find_package( eckit 1.17.1 REQUIRED COMPONENTS MPI )
 find_package( fckit 0.9.5 REQUIRED )
 if(OpenMP_FOUND)
-    find_package( atlas 0.35.0 REQUIRED COMPONENTS OMP_Fortran TESSELATION)
+    find_package( atlas 0.35.0 REQUIRED COMPONENTS OMP_Fortran)
 else()
-    find_package( atlas 0.35.0 REQUIRED COMPONENTS TESSELATION)
+    find_package( atlas 0.35.0 REQUIRED COMPONENTS)
 endif()
 # TODO(Benjamin): check when ATLAS PR #215 is merged into a tagged version to update the version number
 if( atlas_VERSION VERSION_GREATER "0.38.1" )

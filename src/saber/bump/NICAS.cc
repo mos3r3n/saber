@@ -39,6 +39,15 @@ NICAS::NICAS(const oops::GeometryData & geometryData,
     memberIndex_(0) {
   oops::Log::trace() << classname() << "::NICAS starting" << std::endl;
 
+  // Scale-dependent localization
+  nband_ = static_cast<size_t>(params.sdlBands.value());
+  sdlActive_ = (nband_ > 0);
+  if (sdlActive_) {
+    // Activate SDL in BUMP from configuration, so the SDL shared-subgrid build
+    // runs even in ensemble-free applications (e.g. NICAS generation)
+    bump_->setSdlBands(nband_);
+  }
+
   // Read input ATLAS files
   bump_->readAtlasFiles();
 
@@ -85,7 +94,11 @@ void NICAS::read() {
 
 void NICAS::directCalibration(const oops::FieldSets & fsetEns) {
   oops::Log::trace() << classname() << "::directCalibration starting" << std::endl;
-  bump_->addEnsemble(fsetEns);
+  if (sdlActive_) {
+    bump_->addEnsembleSdl(fsetEns, nband_);
+  } else {
+    bump_->addEnsemble(fsetEns);
+  }
   bump_->runDrivers();
   oops::Log::trace() << classname() << "::directCalibration done" << std::endl;
 }
@@ -130,7 +143,11 @@ void NICAS::multiplySqrt(const atlas::Field & cv,
                          oops::FieldSet3D & fset,
                          const size_t & offset) const {
   oops::Log::trace() << classname() << "::multiplySqrt starting" << std::endl;
-  bump_->multiplyNicasSqrt(cv, fset, offset);
+  if (sdlActive_) {
+    bump_->multiplySdlSqrt(cv, fset, offset);
+  } else {
+    bump_->multiplyNicasSqrt(cv, fset, offset);
+  }
   oops::Log::trace() << classname() << "::multiplySqrt done" << std::endl;
 }
 
@@ -140,7 +157,11 @@ void NICAS::multiplySqrtAD(const oops::FieldSet3D & fset,
                            atlas::Field & cv,
                            const size_t & offset) const {
   oops::Log::trace() << classname() << "::multiplySqrtAD starting" << std::endl;
-  bump_->multiplyNicasSqrtAd(fset, cv, offset);
+  if (sdlActive_) {
+    bump_->multiplySdlSqrtAd(fset, cv, offset);
+  } else {
+    bump_->multiplyNicasSqrtAd(fset, cv, offset);
+  }
   oops::Log::trace() << classname() << "::multiplySqrtAD done" << std::endl;
 }
 

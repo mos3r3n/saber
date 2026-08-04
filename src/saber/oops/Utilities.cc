@@ -92,14 +92,27 @@ size_t getNensFromConfig(const eckit::Configuration & conf) {
     if (conf.has(ensType)) {
       eckit::LocalConfiguration ensTypeConf = conf.getSubConfiguration(ensType);
 
-      ASSERT(ensTypeConf.has("members from template") || ensTypeConf.has("members"));
+      ASSERT(ensTypeConf.has("members from template list") ||
+             ensTypeConf.has("members from template") || ensTypeConf.has("members"));
       ASSERT(!(ensTypeConf.has("members from template") && ensTypeConf.has("members")));
+      ASSERT(!(ensTypeConf.has("members from template list") &&
+               (ensTypeConf.has("members from template") || ensTypeConf.has("members"))));
       nens = getNensFromConfig(ensTypeConf);
     }
   }
   if (conf.has("members")) {
     const auto members = conf.getSubConfigurations("members");
     nens = members.size();
+  } else if (conf.has("members from template list")) {
+    // Multiple template blocks (e.g. ensembles split across several sources,
+    // such as scale bands); total size is the sum over the blocks.
+    const auto tmpls = conf.getSubConfigurations("members from template list");
+    for (const auto & tmpl : tmpls) {
+      ASSERT(tmpl.has("nmembers"));
+      ASSERT(tmpl.has("pattern"));
+      ASSERT(tmpl.has("template"));
+      nens += tmpl.getInt("nmembers");
+    }
   } else if (conf.has("members from template")) {
     const auto members = conf.getSubConfiguration("members from template");
     ASSERT(members.has("nmembers"));
@@ -118,6 +131,31 @@ eckit::LocalConfiguration getEnsSubconfig(const eckit::Configuration & conf, siz
   if (conf.has("members")) {
     const auto members = conf.getSubConfigurations("members");
     if (!members.empty()) memConf = members[iens];
+  } else if (conf.has("members from template list")) {
+    // Locate the template block containing global member iens (blocks are
+    // concatenated in the order listed), then expand it at the local index.
+    const auto tmpls = conf.getSubConfigurations("members from template list");
+    size_t offset = 0;
+    for (const auto & members : tmpls) {
+      const size_t nmem = members.getInt("nmembers");
+      if (iens < offset + nmem) {
+        const size_t ilocal = iens - offset;
+        memConf = members.getSubConfiguration("template");
+        const std::string pattern = members.getString("pattern");
+        const int zpad = members.getInt("zero padding", 0);
+        const std::vector<size_t> except = members.getUnsignedVector("except", {});
+        size_t index = members.getUnsigned("start", 1);
+        for (size_t jj = 0; jj <= ilocal; ++jj) {
+          while (std::count(except.begin(), except.end(), index)) {
+            index++;
+          }
+          if (jj < ilocal) index++;
+        }
+        util::seekAndReplace(memConf, pattern, index, zpad);
+        break;
+      }
+      offset += nmem;
+    }
   } else {
     eckit::LocalConfiguration members = conf.getSubConfiguration("members from template");
     memConf = members.getSubConfiguration("template");
