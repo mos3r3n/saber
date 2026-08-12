@@ -37,8 +37,6 @@ option( ENABLE_BUMP_INSTRUMENTATION "Enable BUMP instrumentation" OFF )
 option( ENABLE_QUENCH "Compile QUENCH and run QUENCH-based tests" ON )
 include( ${PROJECT_NAME}_compiler_flags )
 
-set( CMAKE_Fortran_FLAGS "${CMAKE_Fortran_FLAGS} -fcheck=all -fbacktrace -g -O0" )
-
 ## Dependencies
 # Required
 if( ENABLE_QUENCH )
