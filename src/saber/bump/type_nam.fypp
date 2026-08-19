@@ -106,6 +106,7 @@ type nam_type
    integer :: ng                                              !< Number of groups of variables
    character(len=1024),allocatable :: group_names(:)          !< Group of variables names
    integer,allocatable :: group_index(:)                      !< Variables group index
+   logical,allocatable :: sdl_var_in_group(:,:)               !< Variables iv belongs to group ig (nv,ng)
    logical :: mask_check                                      !< Check that sampling couples and interpolations do not cross mask boundaries
 
    ! Ensemble sizes
@@ -524,18 +525,20 @@ if (conf%get('model',section)) then
          if (section%get('groups',confs)) then
             nam%ng = size(confs)
             allocate(nam%group_names(nam%ng))
+            allocate(nam%sdl_var_in_group(nam%nv,nam%ng))
             nam%group_index = 0
+            nam%sdl_var_in_group = .false.
             do iconf=1,size(confs)
                call nam%get(confs(iconf),'group name',nam%group_names(iconf))
                call confs(iconf)%get_or_die('variables',str_array)
                do it=1,size(str_array)
                   do iv=1,nam%nv
                       if (str_array(it)==nam%variables(iv)) then
+                         nam%sdl_var_in_group(iv,iconf) = .true.
                          if (nam%group_index(iv)==0) then
                             nam%group_index(iv) = iconf
                          else
                             ! SDL: same variables intentionally duplicated across band-groups.
-                            ! Keep the first group assignment and warn instead of aborting.
                             call mpl%warning('${subr}$','variable '//trim(nam%variables(iv))// &
  & ' is present in several groups (kept in first group; expected for SDL bands)')
                          end if
@@ -548,14 +551,19 @@ if (conf%get('model',section)) then
             case ('duplicated','duplicated and weighted')
                nam%ng = 1
                allocate(nam%group_names(nam%ng))
+               allocate(nam%sdl_var_in_group(nam%nv,nam%ng))
+               nam%sdl_var_in_group = .true.
                nam%group_names(1) = 'common'
                nam%group_index = 1
             case default
                nam%ng = nam%nv
                allocate(nam%group_names(nam%ng))
+               allocate(nam%sdl_var_in_group(nam%nv,nam%ng))
+               nam%sdl_var_in_group = .false.
                do iv=1,nam%nv
                   nam%group_names(iv) = nam%variables(iv)
                   nam%group_index(iv) = iv
+                  nam%sdl_var_in_group(iv,iv) = .true.
                end do
             end select
          end if

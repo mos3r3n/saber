@@ -2380,7 +2380,7 @@ integer,intent(in) :: nband            !< Number of SDL bands
 @:probe_in()
 
 bump%sdl%nband = nband
-bump%sdl_active = (nband>0)
+bump%sdl_active = (nband>1)
 
 ! Probe out
 @:probe_out()

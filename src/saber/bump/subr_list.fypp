@@ -987,6 +987,7 @@
 
 ! SDL (scale-dependent localization)
 #:set subr_list = subr_list + ["sdl_setup"]
+#:set subr_list = subr_list + ["sdl_force_min_radius"]
 #:set subr_list = subr_list + ["sdl_alloc_cv"]
 #:set subr_list = subr_list + ["sdl_get_cv_size"]
 #:set subr_list = subr_list + ["sdl_apply_sqrt"]

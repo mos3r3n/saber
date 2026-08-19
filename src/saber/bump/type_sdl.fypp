@@ -34,13 +34,14 @@ type sdl_type
    type(nicas_type) :: nicas                 !< Multi-group NICAS; blk(j)=band j, SHARED subgrid
    type(ens_type),allocatable :: ens(:)      !< Per-band ensembles (1:nband)
 contains
-   procedure :: setup         => sdl_setup
-   procedure :: alloc_cv      => sdl_alloc_cv
-   procedure :: get_cv_size   => sdl_get_cv_size
-   procedure :: apply_sqrt    => sdl_apply_sqrt
-   procedure :: apply_sqrt_ad => sdl_apply_sqrt_ad
-   procedure :: apply_bens    => sdl_apply_bens
-   procedure :: test_adjoint  => sdl_test_adjoint
+   procedure :: setup            => sdl_setup
+   procedure :: force_min_radius => sdl_force_min_radius
+   procedure :: alloc_cv         => sdl_alloc_cv
+   procedure :: get_cv_size      => sdl_get_cv_size
+   procedure :: apply_sqrt       => sdl_apply_sqrt
+   procedure :: apply_sqrt_ad    => sdl_apply_sqrt_ad
+   procedure :: apply_bens       => sdl_apply_bens
+   procedure :: test_adjoint     => sdl_test_adjoint
 end type sdl_type
 
 private
@@ -99,6 +100,7 @@ else
    call sdl%nicas%blk(1)%copy_cmat(mpl,nam,geom,cmat%blk(1))
    call sdl%nicas%blk(1)%compute_parameters(mpl,rng,nam,geom)
    do jb=2,sdl%nband
+      call sdl%force_min_radius(mpl,nam,geom,cmat)
       sdl%nicas%blk(jb)%ncmp = nam%fit_ncmp
       call sdl%nicas%blk(jb)%clone_from(mpl,sdl%nicas%blk(1))
       ! clone_from deep-copies band 1 wholesale, so re-stamp this band's index
@@ -124,6 +126,63 @@ end do
 @:probe_out()
 
 end subroutine sdl_setup
+
+!----------------------------------------------------------------------
+! Subroutine: sdl_force_min_radius
+!> Force band 1's sampling radius (cmat%blk(1)%rhs/rvs/as) to the pointwise
+!> minimum horizontal/vertical length-scale found across all SDL bands, so
+!> the shared subgrid sampled from band 1 (nicas_cmp_compute_horizontal uses
+!> rhs/rvs, not rh/rv) resolves the shortest band rather than just band 1's
+!> own configured scale. Only the sampling fields are touched: each band's
+!> own rh/rv/a (its actual localization reach, used later by rebuild_convol)
+!> is left untouched.
+!----------------------------------------------------------------------
+subroutine sdl_force_min_radius(sdl,mpl,nam,geom,cmat)
+
+implicit none
+
+class(sdl_type),intent(in) :: sdl      !< SDL data
+type(mpl_type),intent(inout) :: mpl    !< MPI data
+type(nam_type),intent(in) :: nam       !< Namelist
+type(geom_type),intent(in) :: geom     !< Geometry
+type(cmat_type),intent(inout) :: cmat  !< C matrix with nband blocks (per-band rh/rv)
+
+integer :: jb,il0,ic0a,icmp,jbmin
+
+@:set_name(sdl_force_min_radius)
+@:probe_in()
+
+do icmp=1,cmat%blk(1)%ncmp
+   do il0=1,geom%nl0
+      do ic0a=1,geom%nc0a
+         if (geom%gmask_c0a(ic0a,il0)) then
+            ! Find the band with the shortest horizontal length-scale at
+            ! this point/level/component (missing values excluded)
+            jbmin = 0
+            do jb=1,sdl%nband
+               if (mpl%msv%isnot(cmat%blk(jb)%rh(ic0a,il0,icmp))) then
+                  if ((jbmin==0).or.(cmat%blk(jb)%rh(ic0a,il0,icmp)<cmat%blk(jbmin)%rh(ic0a,il0,icmp))) jbmin = jb
+               end if
+            end do
+
+            ! Copy that band's radius/amplitude into band 1's sampling fields
+            if (jbmin>0) then
+               cmat%blk(1)%rhs(ic0a,il0,icmp) = cmat%blk(jbmin)%rh(ic0a,il0,icmp)
+               cmat%blk(1)%rvs(ic0a,il0,icmp) = cmat%blk(jbmin)%rv(ic0a,il0,icmp)
+               cmat%blk(1)%as(ic0a,il0,icmp) = cmat%blk(jbmin)%a(ic0a,il0,icmp)
+            else
+               cmat%blk(1)%rhs(ic0a,il0,icmp) = mpl%msv%valr
+               cmat%blk(1)%rvs(ic0a,il0,icmp) = mpl%msv%valr
+               cmat%blk(1)%as(ic0a,il0,icmp) = mpl%msv%valr
+            end if
+         end if
+      end do
+   end do
+end do
+
+@:probe_out()
+
+end subroutine sdl_force_min_radius
 
 !----------------------------------------------------------------------
 ! Subroutine: sdl_alloc_cv
@@ -256,7 +315,7 @@ do ie=1,sdl%ne
       call sdl%nicas%blk(jb)%apply_sqrt(mpl,geom,cv%blk(icv),loc2d)
       call sdl%ens(jb)%get_c0(mpl,nam,geom,'pert',ie,pert)
       do iv=1,nam%nv
-         fld(:,:,iv) = fld(:,:,iv)+inv_sqrt*pert(:,:,iv)*loc2d
+         if (nam%sdl_var_in_group(iv,jb)) fld(:,:,iv) = fld(:,:,iv)+inv_sqrt*pert(:,:,iv)*loc2d
       end do
    end do
 end do
@@ -332,7 +391,7 @@ do ie=1,sdl%ne
       call sdl%ens(jb)%get_c0(mpl,nam,geom,'pert',ie,pert)
       loc2d = zero
       do iv=1,nam%nv
-         loc2d = loc2d+inv_sqrt*pert(:,:,iv)*fld(:,:,iv)
+         if (nam%sdl_var_in_group(iv,jb)) loc2d = loc2d+inv_sqrt*pert(:,:,iv)*fld(:,:,iv)         
       end do
 
       ! Adjoint band sqrt into scratch block, accumulate into cv%blk(icv)
