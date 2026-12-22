@@ -1,0 +1,20 @@
+# Latent (autoencoder) background error for SABER
+
+`LatentDecoder` is an outer block applying the Jacobian G of an autoencoder's decoder,
+linearized at the background: B = G(xb) G(xb)^T. The latent variance is stored in the model
+file, so the central block is `ID`.
+
+1. `regrid_mpas.py`: MPAS ensemble (6-h forecasts) -> training grid
+2. `train_ae_b.py stats | train | bz | check | export`: writes `latent_b.ts`
+3. `hybrid_b_latent.yaml`: example hybrid B for MPAS-JEDI 4.0.1
+
+## Build
+The block is compiled only when libtorch is given: add `-DTorch_ROOT=/path/to/libtorch` to the
+ecbuild command of the bundle. For a pip install, this is the `torch` package directory.
+Run `export` with the same PyTorch version.
+
+## Notes
+- Requires `state variables to inverse` in the `interpolation` block; without it xb is not regridded.
+- The network runs on MPI rank 0 (fields are gathered and scattered). SABER links CPU libtorch only.
+- `single precision: true` is faster, but may fail strict adjoint tests.
+- No reference-based ctest is included yet.

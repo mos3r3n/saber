@@ -1,0 +1,92 @@
+/*
+ * This software is licensed under the terms of the Apache Licence Version 2.0
+ * which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+ */
+
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "atlas/field.h"
+
+#include "oops/base/FieldSet3D.h"
+#include "oops/base/GeometryData.h"
+#include "oops/base/Variables.h"
+#include "oops/util/parameters/Parameter.h"
+#include "oops/util/parameters/RequiredParameter.h"
+
+#include "saber/blocks/SaberBlockParametersBase.h"
+#include "saber/blocks/SaberOuterBlockBase.h"
+
+namespace saber {
+namespace latent {
+
+// -----------------------------------------------------------------------------
+
+class LatentDecoderParameters : public SaberBlockParametersBase {
+  OOPS_CONCRETE_PARAMETERS(LatentDecoderParameters, SaberBlockParametersBase)
+
+ public:
+  /// File written by `train_ae_b.py export`
+  oops::RequiredParameter<std::string> modelPath{"model path", this};
+  /// Coarse regional grid carrying the latent channels
+  oops::RequiredParameter<eckit::LocalConfiguration> latentGeom{"latent geometry", this};
+  /// "cpu" or, with a CUDA build of libtorch, "cuda"
+  oops::Parameter<std::string> device{"device", "cpu", this};
+  /// Single precision is faster, but too inexact for strict adjoint tests
+  oops::Parameter<bool> singlePrecision{"single precision", false, this};
+
+  oops::Variables mandatoryActiveVars() const override {return oops::Variables();}
+};
+
+// -----------------------------------------------------------------------------
+
+/// \brief Outer block applying the Jacobian G of an autoencoder's decoder.
+///
+/// B = G(xb) G(xb)^T with G = dD/dz at z = E(xb). The latent variance is inside
+/// the model file, so the central block is ID (or a unit-variance correlation).
+/// The network runs on the root task; fields are gathered and scattered.
+class LatentDecoder : public SaberOuterBlockBase {
+ public:
+  static const std::string classname() {return "saber::latent::LatentDecoder";}
+
+  typedef LatentDecoderParameters Parameters_;
+
+  LatentDecoder(const oops::GeometryData &,
+                const oops::Variables &,
+                const eckit::Configuration &,
+                const Parameters_ &,
+                const oops::FieldSet3D &,
+                const oops::FieldSet3D &);
+  virtual ~LatentDecoder();
+
+  const oops::GeometryData & innerGeometryData() const override {return *innerGeomData_;}
+  const oops::Variables & innerVars() const override {return innerVars_;}
+
+  void multiply(oops::FieldSet3D &) const override;    // G dz
+  void multiplyAD(oops::FieldSet3D &) const override;  // G^T dx
+
+ private:
+  struct Network;  // hides libtorch from this header
+
+  void print(std::ostream &) const override;
+
+  /// Distributed fields -> [channel][point] on the root task
+  std::vector<double> gather(const oops::GeometryData &, const oops::Variables &,
+                             const oops::FieldSet3D &) const;
+  /// [channel][point] on the root task -> distributed fields
+  atlas::FieldSet scatter(const oops::GeometryData &, const oops::Variables &,
+                          const std::vector<double> &) const;
+
+  std::unique_ptr<oops::GeometryData> innerGeomData_;
+  oops::Variables innerVars_;
+  oops::Variables channelVars_;  // outer variables in the network's channel order
+  std::unique_ptr<Network> net_;
+};
+
+// -----------------------------------------------------------------------------
+
+}  // namespace latent
+}  // namespace saber

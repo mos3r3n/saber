@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Train an autoencoder whose decoder Jacobian models background error (B).
+
+    B = G(xb) * Bz * G(xb)^T,   G = dD/dz at z = E(xb)
+
+Designed for a short ensemble archive (e.g. 1 month, 32 members, 6-hourly).
+Both halves are "linear EOF path + neural correction". The EOF path is fitted first
+and the correction starts at zero, so training starts from EOF skill and the saved
+model is never worse than EOFs on the validation block.
+
+INPUT FILES (in --data)
+  states.npy  float32 [time, member, channel, y, x]
+              BACKGROUND FORECASTS (e.g. 6-h), not analyses, already
+              interpolated from the model mesh to the regular network grid.
+              y and x must be divisible by DOWN (below). Channels = every variable/level.
+  static.npy  float32 [n_static, y, x]   terrain, land mask, ... scaled to ~[-1, 1]
+
+STEPS (run in this order)
+  python train_ae_b.py stats --data DIR --out RUN
+  python train_ae_b.py train --data DIR --out RUN
+  python train_ae_b.py bz    --data DIR --out RUN
+  python train_ae_b.py check --data DIR --out RUN
+  python train_ae_b.py export --data DIR --out RUN
+
+The network is convolutional, so `stats` and `train` may use a LARGER area than the
+analysis domain: give them --data BIG, then give bz, check and export --data RECT with
+the same --out. Both must have the same times, spacing and channels.
+
+The time axis is split into contiguous blocks (train | gap | val | gap | test),
+never at random, because neighbouring cycles contain nearly the same weather.
+"""
+import argparse
+import json
+import math
+import os
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.func import jvp, vjp
+
+DOWN = 4  # total downsampling factor (2, 4 or 8); 4 keeps finer detail for convection
+
+
+# ---------------------------------------------------------------- network
+class ChannelNorm(nn.Module):
+    """LayerNorm over channels at each point.
+
+    GroupNorm/BatchNorm average over space, so a network trained on crops would
+    behave differently on the full domain. This one does not.
+    """
+    def __init__(self, c):
+        super().__init__()
+        self.norm = nn.LayerNorm(c)
+
+    def forward(self, x):
+        return self.norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+
+
+def conv(ci, co, k=3, stride=1):
+    return nn.Conv2d(ci, co, k, stride, k // 2, padding_mode="replicate")
+
+
+class Res(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.f = nn.Sequential(ChannelNorm(c), nn.GELU(), conv(c, c),
+                               ChannelNorm(c), nn.GELU(), conv(c, c))
+
+    def forward(self, x):
+        return x + self.f(x)
+
+
+class Encoder(nn.Module):
+    def __init__(self, nc, ns, width, nz):
+        super().__init__()
+        self.eof = nn.Conv2d(nc * DOWN ** 2, nz, 1, bias=False)
+        self.post = nn.Conv2d(nz, nz, 1, bias=False)     # whitening, set by `bz`
+        nn.init.dirac_(self.post.weight)
+        self.post.weight.requires_grad_(False)
+        layers = [conv(nc + ns, width), Res(width)]
+        for _ in range(int(math.log2(DOWN))):
+            layers += [conv(width, width, 3, 2), Res(width)]
+        layers += [Res(width), conv(width, nz, 1)]
+        nn.init.zeros_(layers[-1].weight)
+        nn.init.zeros_(layers[-1].bias)
+        self.net = nn.Sequential(*layers)
+
+    def forward(self, x, s):
+        return self.post(self.eof(F.pixel_unshuffle(x, DOWN)) + self.net(torch.cat([x, s], 1)))
+
+
+class Decoder(nn.Module):
+    """No skip connections from the encoder: everything passes through z."""
+    def __init__(self, nc, ns, width, nz):
+        super().__init__()
+        self.eof = nn.Conv2d(nz, nc * DOWN ** 2, 1, bias=False)
+        self.pre = nn.Conv2d(nz, nz, 1, bias=False)      # inverse of encoder.post
+        nn.init.dirac_(self.pre.weight)
+        self.pre.weight.requires_grad_(False)
+        self.inp = nn.Sequential(conv(nz + ns, width, 1), Res(width), Res(width))
+        self.up = nn.ModuleList(
+            nn.Sequential(nn.Upsample(scale_factor=2.0, mode="bilinear", align_corners=False),
+                          conv(width, width), Res(width))
+            for _ in range(int(math.log2(DOWN))))
+        self.mix = conv(width + ns, width)
+        self.out = nn.Sequential(Res(width), conv(width, nc, 1))
+        nn.init.zeros_(self.out[-1].weight)
+        nn.init.zeros_(self.out[-1].bias)
+
+    def forward(self, z, s):
+        z = self.pre(z)
+        h = self.inp(torch.cat([z, F.avg_pool2d(s, DOWN)], 1))
+        for up in self.up:
+            h = up(h)
+        return F.pixel_shuffle(self.eof(z), DOWN) + self.out(self.mix(torch.cat([h, s], 1)))
+
+
+# ---------------------------------------------------------------- data
+def splits(nt, gap):
+    """Contiguous 70/15/15 blocks separated by `gap` cycles."""
+    use = nt - 2 * gap
+    if use < 6:
+        raise SystemExit(f"Only {nt} times: too few for gap={gap}")
+    ntr, nva = int(round(0.70 * use)), max(1, int(round(0.15 * use)))
+    a, b = ntr + gap, ntr + gap + nva
+    return {"train": range(0, ntr), "val": range(a, b), "test": range(b + gap, nt)}
+
+
+class Data:
+    def __init__(self, a, need_stats=True):
+        self.x = np.load(os.path.join(a.data, "states.npy"), mmap_mode="r")
+        self.s = torch.from_numpy(np.load(os.path.join(a.data, "static.npy")).astype("f4"))
+        self.nt, self.nm, self.nc, self.ny, self.nx = self.x.shape
+        if self.ny % DOWN or self.nx % DOWN:
+            raise SystemExit(f"y and x must be divisible by {DOWN}")
+        self.split = splits(self.nt, a.gap)
+        self.dev = a.device
+        if need_stats:
+            st = np.load(os.path.join(a.out, "stats.npz"))
+            self.mean = torch.from_numpy(st["mean"])[:, None, None]
+            self.std = torch.from_numpy(st["std"])[:, None, None]
+            # background error std in NORMALIZED units, per channel
+            self.err = torch.from_numpy(st["err"])[None, :, None, None].to(self.dev)
+
+    def state(self, t, m, box=None):
+        j, i, n = box if box else (0, 0, None)
+        sl = (slice(j, j + n), slice(i, i + n)) if n else (slice(None), slice(None))
+        x = torch.from_numpy(np.array(self.x[(t, m, slice(None)) + sl], dtype="f4"))
+        return (x - self.mean) / self.std
+
+    def static(self, box=None):
+        if box is None:
+            return self.s
+        j, i, n = box
+        return self.s[:, j:j + n, i:i + n]
+
+    def batch(self, items):
+        """items: (t, m1, m2, box) -> xb, dx, static.  dx = member2 - member1."""
+        xb = torch.stack([self.state(t, m1, b) for t, m1, _, b in items])
+        x2 = torch.stack([self.state(t, m2, b) for t, _, m2, b in items])
+        s = torch.stack([self.static(b) for *_, b in items])
+        return xb.to(self.dev), (x2 - xb).to(self.dev), s.to(self.dev)
+
+
+def full_pairs(d, name, per_time):
+    """Full-domain pairs, cyclic so that every member is used equally."""
+    return [(t, m, (m + 1 + t % (d.nm - 1)) % d.nm, None)
+            for t in d.split[name] for m in range(min(per_time, d.nm))]
+
+
+def models(a, d, load="final.pt"):
+    enc = Encoder(d.nc, d.s.shape[0], a.width, a.latent)
+    dec = Decoder(d.nc, d.s.shape[0], a.width, a.latent)
+    if load:
+        ck = torch.load(os.path.join(a.out, load), map_location="cpu", weights_only=True)
+        enc.load_state_dict(ck["enc"])
+        dec.load_state_dict(ck["dec"])
+    return enc.to(a.device), dec.to(a.device)
+
+
+# ---------------------------------------------------------------- steps
+def cmd_stats(a):
+    d = Data(a, need_stats=False)
+    n, s1, s2, e2 = 0, 0.0, 0.0, 0.0
+    for t in d.split["train"]:                       # training block only
+        x = np.array(d.x[t], dtype="f8")
+        if not np.isfinite(x).all():
+            raise SystemExit(f"Missing or non-finite values at time index {t}")
+        s1, s2, n = s1 + x.mean((0, 2, 3)), s2 + (x ** 2).mean((0, 2, 3)), n + 1
+        e2 = e2 + x.var(0, ddof=1).mean((1, 2))
+    mean = s1 / n
+    std = np.sqrt(np.maximum(s2 / n - mean ** 2, 0))
+    if (std == 0).any():
+        raise SystemExit(f"Constant channels, remove them: {np.where(std == 0)[0].tolist()}")
+    err = np.sqrt(e2 / n) / std
+    err = np.maximum(err, 0.05 * np.median(err))     # stop near-zero-error channels dominating
+    os.makedirs(a.out, exist_ok=True)
+    np.savez(os.path.join(a.out, "stats.npz"), mean=mean.astype("f4"),
+             std=std.astype("f4"), err=err.astype("f4"))
+    comp = d.nc * DOWN ** 2 / a.latent
+    print({k: (v[0], v[-1], len(v)) for k, v in d.split.items()}, "(first, last, count)")
+    print(f"channels={d.nc} members={d.nm} grid={d.ny}x{d.nx} compression={comp:.0f}x")
+
+
+def patches(x):
+    return F.pixel_unshuffle(x, DOWN).permute(0, 2, 3, 1).flatten(0, 2)
+
+
+def fit_eof(a, d):
+    """EOFs of DOWNxDOWN-point, all-channel blocks of training increments (error units)."""
+    rng, rows = np.random.default_rng(1), []
+    tr = full_pairs(d, "train", d.nm)
+    tr = [tr[q] for q in rng.permutation(len(tr))[:400]]
+    take = math.ceil(max(4 * a.latent, a.eof_samples) / len(tr))
+    for p in tr:
+        x = patches(d.batch([p])[1] / d.err) / math.sqrt(2)
+        rows.append(x[torch.randperm(len(x), device=x.device)[:take]].cpu())
+    X = torch.cat(rows)
+    if min(X.shape) < a.latent:
+        raise SystemExit("--latent is larger than the data supports; reduce it")
+    _, sv, V = torch.svd_lowrank(X, q=a.latent, niter=4)
+    print(f"EOF start: {a.latent} modes hold {float((sv**2).sum() / (X**2).sum()):.1%} of variance")
+    return V, (sv / math.sqrt(len(X))).clamp_min(1e-6)
+
+
+def set_eof(enc, dec, d, V, sd):
+    e = d.err[0, :, 0, 0].cpu().repeat_interleave(DOWN ** 2)      # pixel_unshuffle order
+    with torch.no_grad():
+        enc.eof.weight.copy_((V / sd / e[:, None]).T[..., None, None])
+        dec.eof.weight.copy_((V * sd * e[:, None])[..., None, None])
+
+
+def losses(enc, dec, d, xb, dx, s):
+    zb = enc(xb, s)
+    dz = enc(xb + dx, s) - zb
+    rec, inc = jvp(lambda z: dec(z, s), (zb,), (dz,))
+    # dx is a member difference: its variance is 2x the error variance
+    return (((rec - xb) / d.err) ** 2).mean(), (((inc - dx) / d.err) ** 2).mean() / 2
+
+
+def cmd_train(a):
+    torch.manual_seed(a.seed)
+    rng = np.random.default_rng(a.seed)
+    d = Data(a)
+    enc, dec = models(a, d, load=None)
+    set_eof(enc, dec, d, *fit_eof(a, d))
+    lin = [enc.eof.weight, dec.eof.weight]
+    net = [p for m in (enc.net, dec.inp, dec.up, dec.mix, dec.out) for p in m.parameters()]
+    params = lin + net
+    print(f"parameters: {sum(p.numel() for p in params) / 1e6:.2f} M")
+    opt = torch.optim.AdamW([{"params": net, "weight_decay": a.wd},
+                             {"params": lin, "weight_decay": 0.0, "lr": a.lr * 0.05}], lr=a.lr)
+    total = a.steps
+    warm = max(1, total // 10)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda k: min(
+        (k + 1) / warm, 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * k / total))))
+    crop = min(a.crop, d.ny, d.nx) // DOWN * DOWN
+    val = full_pairs(d, "val", 2)
+
+    def validate():
+        with torch.no_grad():
+            r = [[float(v) for v in losses(enc, dec, d, *d.batch([p]))] for p in val]
+        return np.mean(r, 0)
+
+    def save():
+        torch.save({"enc": enc.state_dict(), "dec": dec.state_dict()},
+                   os.path.join(a.out, "best.pt"))
+        with open(os.path.join(a.out, "config.json"), "w") as fh:
+            json.dump({"width": a.width, "latent": a.latent}, fh)
+
+    start = best = validate()[1]
+    save()
+    print(f"step      0  val inc {best:.4f}  <- EOF baseline")
+    bad = 0
+    for k in range(total):
+        items = []
+        for _ in range(a.batch):
+            m1, m2 = rng.choice(d.nm, 2, replace=False)
+            box = (int(rng.integers(0, d.ny - crop + 1)),
+                   int(rng.integers(0, d.nx - crop + 1)), crop)
+            items.append((int(rng.choice(d.split["train"])), int(m1), int(m2), box))
+        ls, li = losses(enc, dec, d, *d.batch(items))
+        opt.zero_grad()
+        (a.state_weight * ls + li).backward()
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step()
+        sched.step()
+        if (k + 1) % a.eval_every == 0 or k + 1 == total:
+            vs, vi = validate()
+            print(f"step {k+1:6d}  train inc {li.item():.4f}  val inc {vi:.4f}  "
+                  f"val state {vs:.2f}", flush=True)
+            if vi < best:
+                best, bad = vi, 0
+                save()
+            else:
+                bad += 1
+                if bad >= a.patience:
+                    print("early stop: validation no longer improving")
+                    break
+    print(f"validation increment loss: EOF {start:.4f} -> best {best:.4f} "
+          f"(1 = no skill, 0 = perfect)")
+    if best > 0.97 * start:
+        print("WARNING: almost no gain over EOFs; prefer the EOF model or get more data")
+
+
+def latent_stats(d, enc, name):
+    var, cov, nb, n = 0.0, 0.0, 0.0, 0
+    with torch.no_grad():
+        for p in full_pairs(d, name, d.nm):
+            xb, dx, s = d.batch([p])
+            dz = ((enc(xb + dx, s) - enc(xb, s)) / math.sqrt(2))[0].double().cpu()
+            f = dz.flatten(1)
+            var, cov, n = var + dz ** 2, cov + f @ f.T / f.shape[1], n + 1
+            nb = nb + (dz[:, :, 1:] * dz[:, :, :-1]).mean((1, 2))
+    return var / n, cov / n, nb / n, n
+
+
+def cmd_bz(a):
+    """Rotate the latent space so channels are uncorrelated with unit variance.
+
+    After this, Bz = identity is the pooled estimate, and bz_std.npy adds a damped
+    local variation. The rotation is stored inside the encoder and decoder.
+    """
+    d = Data(a)
+    enc, dec = models(a, d, "best.pt")
+    _, cov, _, n = latent_stats(d, enc, "train")
+    cov = cov + 1e-6 * cov.diagonal().mean() * torch.eye(len(cov), dtype=cov.dtype)
+    L = torch.linalg.cholesky(cov)
+    with torch.no_grad():
+        enc.post.weight.copy_(torch.linalg.inv(L).float()[..., None, None])
+        dec.pre.weight.copy_(L.float()[..., None, None])
+    torch.save({"enc": enc.state_dict(), "dec": dec.state_dict()}, os.path.join(a.out, "final.pt"))
+    var, cov, nb, _ = latent_stats(d, enc, "train")
+    vval, _, _, _ = latent_stats(d, enc, "val")
+    bz = a.local_weight * var + (1 - a.local_weight) * var.mean((1, 2), keepdim=True)
+    np.save(os.path.join(a.out, "bz_std.npy"), bz.sqrt().numpy().astype("f4"))
+    off = (cov - torch.diag(cov.diagonal())).abs().max()
+    print(f"Bz from {n} pairs; max channel correlation after rotation {float(off):.1e}")
+    print(f"val/train latent variance ratio {float(vval.mean() / var.mean()):.2f} (want about 1)")
+    c = nb / cov.diagonal()
+    print(f"correlation between neighbouring latent points: mean |r| {float(c.abs().mean()):.2f}")
+    if c.abs().mean() > 0.2:
+        print("NOTE: a diagonal Bz ignores this; add a short horizontal correlation "
+              "(e.g. a diffusion or NICAS central block) on the latent grid")
+
+
+def cmd_check(a):
+    d = Data(a)
+    enc, dec = models(a, d)
+    V = fit_eof(a, d)[0].to(a.device)
+    bz = torch.from_numpy(np.load(os.path.join(a.out, "bz_std.npy")))[None].to(a.device)
+    ae = eof = tot = real = 0.0
+    fake, n = 0.0, 0
+    with torch.no_grad():
+        for p in full_pairs(d, "test", 8):
+            xb, dx, s = d.batch([p])
+            zb = enc(xb, s)
+            f = lambda z: dec(z, s)
+            inc = jvp(f, (zb,), (enc(xb + dx, s) - zb,))[1]
+            P = patches(dx / d.err)
+            ae += ((inc - dx) ** 2).mean((0, 2, 3))
+            tot += (dx ** 2).mean((0, 2, 3))
+            eof += float(((P - P @ V @ V.T) ** 2).mean())
+            real += float(((dx / d.err) ** 2).mean())
+            fake += (jvp(f, (zb,), (bz * torch.randn_like(zb),))[1] ** 2).mean((0, 2, 3))
+            n += 1
+    e = d.err[0, :, 0, 0]
+    ae_all = float((ae / e ** 2).mean())
+    print(f"TEST increment error ratio (rms, 0 = perfect, 1 = no skill)")
+    print(f"  autoencoder {math.sqrt(ae_all / real):.3f}    EOF, same latent size "
+          f"{math.sqrt(eof / real):.3f}")
+    r, sp = (ae / tot).sqrt().cpu().numpy(), (fake / (tot / 2)).sqrt().cpu().numpy()
+    print(f"  worst channels: {[(int(c), round(float(r[c]), 2)) for c in np.argsort(-r)[:5]]}")
+    print(f"Spread ratio, B sample / ensemble (want about 1): median {np.median(sp):.2f}, "
+          f"range {sp.min():.2f}-{sp.max():.2f}")
+    np.savez(os.path.join(a.out, "check.npz"), increment_error=r, spread_ratio=sp)
+
+    # Adjoint test in float64: <G dz, w> = <dz, G^T w>
+    dec64, xb64, s64 = dec.double(), xb.double(), s.double()
+    zb = enc.double()(xb64, s64).detach()
+    f = lambda z: dec64(z, s64)
+    dz, w = torch.randn_like(zb), torch.randn_like(xb64)
+    lhs = (jvp(f, (zb,), (dz,))[1] * w).sum()
+    rhs = (dz * vjp(f, zb)[1](w)[0]).sum()
+    print(f"Adjoint relative error {abs(((lhs - rhs) / lhs).item()):.1e} (want < 1e-10)")
+
+
+class Bundle(nn.Module):
+    """Everything the SABER LatentDecoder block needs, in physical units.
+
+    encode: background on the fine grid -> latent state (scaled so that Bz = identity)
+    decode: latent -> fine grid. Only its Jacobian is used, so the mean is left out.
+    The fine grid is the network grid refined by `average` (see regrid_mpas.py).
+    """
+    def __init__(self, enc, dec, d, bz, avg, names, levels):
+        super().__init__()
+        self.enc, self.dec, self.avg = enc, dec, avg
+        self.register_buffer("s", d.static()[None].clone())
+        self.register_buffer("mean", d.mean[None].clone())
+        self.register_buffer("std", d.std[None].clone())
+        self.register_buffer("bz", bz[None].clone())
+        self.register_buffer("shape", torch.tensor(
+            [d.nc, d.ny * avg, d.nx * avg, bz.shape[0], bz.shape[1], bz.shape[2]]))
+        self.register_buffer("names", torch.tensor(list(",".join(names).encode())))
+        self.register_buffer("levels", torch.tensor(levels))
+
+    def encode(self, x):
+        if self.avg > 1:
+            x = F.avg_pool2d(x, self.avg)
+        return self.enc((x - self.mean) / self.std, self.s) / self.bz
+
+    def decode(self, z):
+        y = self.dec(z * self.bz, self.s) * self.std
+        if self.avg > 1:
+            y = F.interpolate(y, scale_factor=float(self.avg), mode="bilinear",
+                              align_corners=False)
+        return y
+
+
+def cmd_export(a):
+    """Write latent_b.ts, the one file read by the SABER LatentDecoder block."""
+    if not hasattr(torch.jit, "trace_module"):
+        raise SystemExit("This PyTorch has no TorchScript export. Run only this step in an "
+                         "environment with the version you link SABER to, e.g. torch==2.12.1")
+    a.device = "cpu"
+    d = Data(a)
+    enc, dec = models(a, d)
+    gj = os.path.join(a.data, "grid.json")
+    if not os.path.exists(gj):
+        raise SystemExit("grid.json (written by regrid_mpas.py) is needed for export")
+    with open(gj) as fh:
+        g = json.load(fh)
+    names, avg = g["channels"], g.get("average", 1)
+    levels = [g["levels"]] * (len(names) - 1) + [1]
+    if sum(levels) != d.nc:
+        raise SystemExit("grid.json does not match the number of channels in states.npy")
+    bz = torch.from_numpy(np.load(os.path.join(a.out, "bz_std.npy")))
+    b = Bundle(enc, dec, d, bz, avg, names, levels).eval()
+    for p in b.parameters():
+        p.requires_grad_(False)
+    x = d.state(d.split["test"][0], 0)[None] * d.std + d.mean
+    x = x.repeat_interleave(avg, 2).repeat_interleave(avg, 3)
+    z = b.encode(x)
+    f = os.path.join(a.out, "latent_b.ts")
+    torch.jit.trace_module(b, {"encode": x, "decode": z}).save(f)
+    ts = torch.jit.load(f).double()
+    b, x = b.double(), x.double()
+    z, dz = b.encode(x), torch.randn_like(z, dtype=torch.float64)
+    z1 = ts.encode(x).detach().requires_grad_(True)
+    y = ts.decode(z1)
+    u = torch.zeros_like(y, requires_grad=True)
+    got = torch.autograd.grad(torch.autograd.grad(y, z1, u, create_graph=True)[0], u, dz)[0]
+    ref = jvp(b.decode, (z,), (dz,))[1]
+    if "dx" in g:
+        fine, k = g["dx"] / avg, avg * DOWN
+        print(f"SABER yaml, interpolation inner geometry: nx {d.nx * avg}, ny {d.ny * avg}, "
+              f"dx/dy {fine:g}")
+        print(f"SABER yaml, LatentDecoder latent geometry: nx {d.nx // DOWN}, "
+              f"ny {d.ny // DOWN}, dx/dy {fine * k:g}")
+    print(f"wrote {f}; TorchScript JVP relative error {float((got-ref).norm()/ref.norm()):.1e}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("cmd", choices=["stats", "train", "bz", "check", "export"])
+    p.add_argument("--data", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--gap", type=int, default=6, help="cycles dropped between splits")
+    p.add_argument("--latent", type=int, default=64, help="latent channels")
+    p.add_argument("--width", type=int, default=128)
+    p.add_argument("--crop", type=int, default=128)
+    p.add_argument("--batch", type=int, default=8)
+    p.add_argument("--steps", type=int, default=30000)
+    p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument("--wd", type=float, default=0.05)
+    p.add_argument("--state-weight", type=float, default=0.001)
+    p.add_argument("--eval-every", type=int, default=500)
+    p.add_argument("--patience", type=int, default=10)
+    p.add_argument("--local-weight", type=float, default=0.3,
+                   help="Bz: 0 = one variance per channel, 1 = fully local")
+    p.add_argument("--eof-samples", type=int, default=8000)
+    p.add_argument("--seed", type=int, default=0)
+    a = p.parse_args()
+    cfg = os.path.join(a.out, "config.json")
+    if a.cmd in ("bz", "check", "export") and os.path.exists(cfg):
+        c = json.load(open(cfg))
+        a.width, a.latent = c["width"], c["latent"]
+    globals()["cmd_" + a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

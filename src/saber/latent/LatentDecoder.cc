@@ -1,0 +1,254 @@
+/*
+ * This software is licensed under the terms of the Apache Licence Version 2.0
+ * which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+ */
+
+// Torch first: eckit and atlas define macros that can clash with it
+#include <torch/script.h>
+#include <torch/torch.h>
+
+#include "saber/latent/LatentDecoder.h"
+
+#include <sstream>
+
+#include "atlas/array.h"
+#include "atlas/functionspace.h"
+#include "atlas/option.h"
+
+#include "eckit/exception/Exceptions.h"
+
+#include "oops/util/Logger.h"
+
+#include "saber/interpolation/Geometry.h"
+
+namespace saber {
+namespace latent {
+
+namespace {
+
+constexpr int root = 0;
+
+std::vector<int64_t> toVector(const torch::Tensor & t) {
+  const torch::Tensor c = t.to(torch::kCPU).to(torch::kLong).contiguous();
+  return std::vector<int64_t>(c.data_ptr<int64_t>(), c.data_ptr<int64_t>() + c.numel());
+}
+
+}  // namespace
+
+// -----------------------------------------------------------------------------
+
+static SaberOuterBlockMaker<LatentDecoder> makerLatentDecoder_("LatentDecoder");
+
+// -----------------------------------------------------------------------------
+
+struct LatentDecoder::Network {
+  torch::jit::script::Module model;
+  torch::Device device{torch::kCPU};
+  torch::Dtype dtype{torch::kDouble};
+  std::vector<int64_t> shape;  // nc, ny, nx, nz, latent ny, latent nx
+  // Graph linearized at z = E(xb), built once and reused at every iteration
+  torch::Tensor z, y, u, gtu;
+
+  torch::Tensor in(const std::vector<double> & v, const int o) const {
+    // from_blob does not copy; .to() may alias, hence clone()
+    return torch::from_blob(const_cast<double *>(v.data()),
+                            {1, shape[o], shape[o + 1], shape[o + 2]},
+                            torch::kDouble).clone().to(device, dtype);
+  }
+
+  static std::vector<double> out(const torch::Tensor & t) {
+    const torch::Tensor c = t.detach().to(torch::kCPU, torch::kDouble).contiguous();
+    return std::vector<double>(c.data_ptr<double>(), c.data_ptr<double>() + c.numel());
+  }
+
+  void linearize(const std::vector<double> & xb) {
+    {
+      torch::NoGradGuard noGrad;
+      z = model.get_method("encode")({in(xb, 0)}).toTensor().detach().clone();
+    }
+    z.requires_grad_(true);
+    y = model.get_method("decode")({z}).toTensor();
+    // u -> G^T u is linear, so differentiating it with respect to u gives G
+    u = torch::zeros_like(y).requires_grad_(true);
+    gtu = torch::autograd::grad({y}, {z}, {u}, /*retain_graph=*/true, /*create_graph=*/true)[0];
+  }
+
+  std::vector<double> forward(const std::vector<double> & dz) const {
+    return out(torch::autograd::grad({gtu}, {u}, {in(dz, 3)}, true)[0]);
+  }
+
+  std::vector<double> adjoint(const std::vector<double> & dx) const {
+    return out(torch::autograd::grad({y}, {z}, {in(dx, 0)}, true)[0]);
+  }
+};
+
+// -----------------------------------------------------------------------------
+
+LatentDecoder::LatentDecoder(const oops::GeometryData & outerGeometryData,
+                             const oops::Variables & outerVars,
+                             const eckit::Configuration & covarConf,
+                             const Parameters_ & params,
+                             const oops::FieldSet3D & xb,
+                             const oops::FieldSet3D & fg)
+  : SaberOuterBlockBase(params, xb.validTime(), outerGeometryData, outerVars),
+    net_(std::make_unique<Network>())
+{
+  oops::Log::trace() << classname() << "::LatentDecoder starting" << std::endl;
+
+  // Every task reads the file for its metadata; only the root task runs the network
+  try {
+    net_->model = torch::jit::load(params.modelPath.value(), torch::kCPU);
+  } catch (const c10::Error & e) {
+    throw eckit::UserError("LatentDecoder: cannot read " + params.modelPath.value() + ": "
+                           + e.what_without_backtrace(), Here());
+  }
+  net_->shape = toVector(net_->model.attr("shape").toTensor());
+  const std::vector<int64_t> levels = toVector(net_->model.attr("levels").toTensor());
+  std::string names;
+  for (const int64_t c : toVector(net_->model.attr("names").toTensor())) {
+    names.push_back(static_cast<char>(c));
+  }
+
+  // Channel order comes from the file; it must cover exactly the outer variables
+  std::stringstream ss(names);
+  std::string name;
+  for (size_t jj = 0; std::getline(ss, name, ','); ++jj) {
+    if (!outerVars.has(name) || !xb.has(name)) {
+      throw eckit::UserError("LatentDecoder: network variable " + name + " is missing from the "
+        "increment or the background. Is it in 'state variables to inverse' of the "
+        "interpolation block?", Here());
+    }
+    if (outerVars[name].getLevels() != levels[jj] || xb[name].shape(1) != levels[jj]) {
+      throw eckit::UserError("LatentDecoder: wrong number of levels for " + name, Here());
+    }
+    channelVars_.push_back(outerVars[name]);
+  }
+  if (channelVars_.size() != outerVars.size()) {
+    throw eckit::UserError("LatentDecoder: some increment variables are not in the network",
+                           Here());
+  }
+
+  // Latent grid
+  const interpolation::Geometry geom(params.latentGeom.value(), outerGeometryData.comm());
+  innerGeomData_.reset(new oops::GeometryData(geom.functionSpace(), geom.fields(), true,
+                                              outerGeometryData.comm()));
+  innerVars_.push_back("latent");
+  innerVars_["latent"].setLevels(net_->shape[3]);
+
+  // Linearize at the background (not the first guess), so B is the same in all outer loops
+  const std::vector<double> xbGlobal = gather(outerGeometryData, channelVars_, xb);
+  if (outerGeometryData.comm().rank() == root) {
+    net_->device = torch::Device(params.device.value());
+    net_->dtype = params.singlePrecision.value() ? torch::kFloat : torch::kDouble;
+    net_->model.to(net_->device, net_->dtype);
+    net_->model.eval();
+    net_->linearize(xbGlobal);
+  }
+
+  oops::Log::info() << "Info     : LatentDecoder: " << net_->shape[0] << " channels on "
+                    << net_->shape[2] << "x" << net_->shape[1] << " -> " << net_->shape[3]
+                    << " on " << net_->shape[5] << "x" << net_->shape[4] << std::endl;
+  oops::Log::trace() << classname() << "::LatentDecoder done" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+LatentDecoder::~LatentDecoder() = default;
+
+// -----------------------------------------------------------------------------
+
+void LatentDecoder::multiply(oops::FieldSet3D & fset) const {
+  oops::Log::trace() << classname() << "::multiply starting" << std::endl;
+  std::vector<double> v = gather(*innerGeomData_, innerVars_, fset);
+  if (outerGeometryData_.comm().rank() == root) v = net_->forward(v);
+  fset.fieldSet() = scatter(outerGeometryData_, channelVars_, v);
+  oops::Log::trace() << classname() << "::multiply done" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+void LatentDecoder::multiplyAD(oops::FieldSet3D & fset) const {
+  oops::Log::trace() << classname() << "::multiplyAD starting" << std::endl;
+  std::vector<double> v = gather(outerGeometryData_, channelVars_, fset);
+  if (outerGeometryData_.comm().rank() == root) v = net_->adjoint(v);
+  fset.fieldSet() = scatter(*innerGeomData_, innerVars_, v);
+  oops::Log::trace() << classname() << "::multiplyAD done" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+std::vector<double> LatentDecoder::gather(const oops::GeometryData & geom,
+                                          const oops::Variables & vars,
+                                          const oops::FieldSet3D & fset) const {
+  const bool isOuter = (&geom == &outerGeometryData_);
+  const size_t npt = isOuter ? net_->shape[1] * net_->shape[2] : net_->shape[4] * net_->shape[5];
+  const bool isRoot = (geom.comm().rank() == root);
+  std::vector<double> v(isRoot ? npt * net_->shape[isOuter ? 0 : 3] : 0);
+  size_t offset = 0;
+  for (const auto & var : vars) {
+    const atlas::idx_t nlev = var.getLevels();
+    atlas::Field global = geom.functionSpace().createField<double>(
+      atlas::option::name(var.name()) | atlas::option::levels(nlev)
+      | atlas::option::global(root));
+    geom.functionSpace().gather(fset[var.name()], global);
+    if (isRoot) {
+      if (static_cast<size_t>(global.shape(0)) != npt) {
+        throw eckit::UserError("LatentDecoder: the grid in the yaml has "
+          + std::to_string(global.shape(0)) + " points but the network expects "
+          + std::to_string(npt), Here());
+      }
+      const auto view = atlas::array::make_view<double, 2>(global);
+      for (atlas::idx_t jlev = 0; jlev < nlev; ++jlev) {
+        for (size_t jj = 0; jj < npt; ++jj) {
+          v[(offset + jlev) * npt + jj] = view(jj, jlev);
+        }
+      }
+    }
+    offset += nlev;
+  }
+  return v;
+}
+
+// -----------------------------------------------------------------------------
+
+atlas::FieldSet LatentDecoder::scatter(const oops::GeometryData & geom,
+                                       const oops::Variables & vars,
+                                       const std::vector<double> & v) const {
+  const bool isRoot = (geom.comm().rank() == root);
+  atlas::FieldSet result;
+  size_t offset = 0;
+  for (const auto & var : vars) {
+    const atlas::idx_t nlev = var.getLevels();
+    const auto options = atlas::option::name(var.name()) | atlas::option::levels(nlev);
+    atlas::Field global = geom.functionSpace().createField<double>(
+      options | atlas::option::global(root));
+    if (isRoot) {
+      auto view = atlas::array::make_view<double, 2>(global);
+      const size_t npt = global.shape(0);
+      for (atlas::idx_t jlev = 0; jlev < nlev; ++jlev) {
+        for (size_t jj = 0; jj < npt; ++jj) {
+          view(jj, jlev) = v[(offset + jlev) * npt + jj];
+        }
+      }
+    }
+    atlas::Field local = geom.functionSpace().createField<double>(options);
+    atlas::array::make_view<double, 2>(local).assign(0.0);
+    geom.functionSpace().scatter(global, local);
+    local.metadata().set("interp_type", "default");
+    local.set_dirty();  // halo points are not filled by scatter
+    result.add(local);
+    offset += nlev;
+  }
+  return result;
+}
+
+// -----------------------------------------------------------------------------
+
+void LatentDecoder::print(std::ostream & os) const {
+  os << classname();
+}
+
+// -----------------------------------------------------------------------------
+
+}  // namespace latent
+}  // namespace saber

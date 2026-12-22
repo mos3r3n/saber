@@ -1,0 +1,65 @@
+# For MPAS-JEDI 4.0.1 / SABER 1.13.0.
+# Hybrid B: 80% localized EnVar + 20% autoencoder. Replace UPPER-CASE values.
+# `train_ae_b.py export` prints the nx, ny, dx and dy for both grids.
+background error:
+  covariance model: hybrid
+  no outer loop update: true            # load the network only once
+  components:
+  - weight:
+      value: 0.2
+    covariance:
+      covariance model: SABER
+      adjoint test: true                # switch off once it passes
+      saber central block:
+        saber block name: ID            # latent variance is inside latent_b.ts
+      saber outer blocks:               # model side first
+      - saber block name: StdDev        # boundary taper: 1 inside, 0 at the edge
+        read:
+          model file:
+            filename: TAPER.nc
+            date: ANALYSIS_DATE
+            stream name: control
+      - saber block name: interpolation # 3 km network grid <-> MPAS cells
+        inner geometry:
+          function space: StructuredColumns
+          partitioner: checkerboard
+          halo: 1
+          grid:
+            type: regional
+            nx: NX
+            ny: NY
+            dx: 3000.0
+            dy: 3000.0
+            lonlat(centre): [LON0, LAT0]
+            y_numbering: 1
+            projection: {type: mercator, longitude0: LON0}
+        forward interpolator: &interp
+          local interpolator type: oops unstructured grid interpolator
+          regional nn fill distance in km: 30.0
+        inverse interpolator: *interp
+        state variables to inverse:     # required: regrids xb for the encoder
+        - air_temperature
+        - water_vapor_mixing_ratio_wrt_moist_air
+        - eastward_wind
+        - northward_wind
+        - air_pressure_at_surface
+      - saber block name: LatentDecoder
+        model path: latent_b.ts
+        latent geometry:
+          function space: StructuredColumns
+          partitioner: checkerboard
+          halo: 1
+          grid:
+            type: regional
+            nx: LATENT_NX
+            ny: LATENT_NY
+            dx: 36000.0
+            dy: 36000.0
+            lonlat(centre): [LON0, LAT0]
+            y_numbering: 1
+            projection: {type: mercator, longitude0: LON0}
+  - weight:
+      value: 0.8
+    covariance:
+      covariance model: ensemble
+      # your existing localization and 32-member "members" sections go here
