@@ -9,7 +9,8 @@ file, so the central block is `ID`.
 3. `hybrid_b_latent.yaml`: example hybrid B for MPAS-JEDI 4.0.1
 
 ## Build
-The block is compiled only when libtorch is given: add `-DTorch_ROOT=/path/to/libtorch` to the
+With the mos3r3n/mpas-bundle branch `feature/latent-decoder-4.0.1`, add `-DBUNDLE_TORCH=ON`: the
+bundle then provides libtorch. Otherwise, the block is compiled only when libtorch is given: add `-DTorch_ROOT=/path/to/libtorch` to the
 ecbuild command of the bundle. For a pip install, this is the `torch` package directory.
 Run `export` with the same PyTorch version.
 

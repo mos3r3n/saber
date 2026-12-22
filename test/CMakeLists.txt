@@ -40,6 +40,9 @@ if( ENABLE_QUENCH )
   endif()
 
   # Override test selection variables using environment variables
+  if( DEFINED ENV{SABER_TEST_TORCHBALANCE} )
+      set( SABER_TEST_TORCHBALANCE $ENV{SABER_TEST_TORCHBALANCE} )
+  endif()
   if( DEFINED ENV{SABER_TEST_FASTLAM} )
       set( SABER_TEST_FASTLAM $ENV{SABER_TEST_FASTLAM} )
   endif()
