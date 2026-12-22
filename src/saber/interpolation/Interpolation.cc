@@ -163,7 +163,12 @@ void Interpolation::inverseMultiply(oops::FieldSet3D & fieldSet) const {
   // Temporary FieldSet of active variables for interpolation source
   atlas::FieldSet sourceFieldSet;
   for (const auto & var : invVars) {
-    sourceFieldSet.add(fieldSet[var.name()]);
+    atlas::Field sourceField = fieldSet[var.name()];
+    if (!sourceField.metadata().has("interp_type")) {
+      // Some models do not set the interpolation type of their fields
+      sourceField.metadata().set("interp_type", "default");
+    }
+    sourceFieldSet.add(sourceField);
   }
 
   // Interpolate to target/inner grid

@@ -20,4 +20,15 @@ Run `export` with the same PyTorch version.
   this block; another hybrid component must supply theirs.
 - The network runs on MPI rank 0 (fields are gathered and scattered). SABER links CPU libtorch only.
 - `single precision: true` is faster, but may fail strict adjoint tests.
-- No reference-based ctest is included yet.
+- `saber outer blocks` are listed from the latent side to the model side: `LatentDecoder` first,
+  then `interpolation`, then any model-side `StdDev`.
+
+## Tests
+    cd <build>/saber/test/latent && ctest
+
+- `saber_latent_quench_1`, `_2`: adjoint test and point response on 1 and 2 MPI tasks
+- `saber_latent_wrong_grid`: a grid that does not match the network gives a clear error
+- `saber_latent_qg_3dvar`: 3D-Var with the OOPS QG model, two outer loops. QG passes its grid as an
+  unstructured mesh, so this also covers the interpolation. It needs OOPS in the same bundle.
+
+The tests are built with Torch only. They need no jedi-model-data and no Python.

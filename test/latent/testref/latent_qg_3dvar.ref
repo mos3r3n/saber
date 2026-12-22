@@ -1,0 +1,35 @@
+CostJo   : Nonlinear Jo(Stream) = 7.8208865691939272e+03, nobs = 600, Jo/n = 1.3034810948656546e+01, err = 4.0000000000000000e+06
+CostJo   : Nonlinear Jo(Wind) = 1.0656078440317629e+03, nobs = 600, Jo/n = 1.7760130733862713e+00, err = 6.0000000000000000e+00
+CostJo   : Nonlinear Jo(WSpeed) = 1.4432829254048977e+02, nobs = 300, Jo/n = 4.8109430846829926e-01, err = 1.2000000000000000e+01
+Adjoint test for block interpolation passed
+Adjoint test for block LatentDecoder passed
+Adjoint test for block ID passed
+CostJb   : Nonlinear Jb = 0.0000000000000000e+00
+CostFunction: Nonlinear J = 9.0308227057661788e+03
+DRPCGMinimizer: reduction in residual norm = 2.0527153152212617e-02
+CostFunction::addIncrement: Analysis: 
+  Valid time: 2010-01-01T12:00:00Z
+  Resolution = 40, 20, 2
+  Streamfunction         :  Min=-4.6872929125255948e+08, Max=9.7530620438392714e+07, RMS=1.7351152277266797e+08
+  Streamfunction LBC     :  Min=-4.0031613555457592e+08, Max=-0.0000000000000000e+00, RMS=2.0631821381632423e+08
+  Potential vorticity LBC:  Min=-6.7293786157197357e-04, Max=5.7902869607001021e-04, RMS=4.4639722241150535e-04
+CostJo   : Nonlinear Jo(Stream) = 4.2984045032278055e+02, nobs = 600, Jo/n = 7.1640075053796759e-01, err = 4.0000000000000000e+06
+CostJo   : Nonlinear Jo(Wind) = 3.0615120852457966e+02, nobs = 600, Jo/n = 5.1025201420763278e-01, err = 6.0000000000000000e+00
+CostJo   : Nonlinear Jo(WSpeed) = 5.5478827038969797e+01, nobs = 300, Jo/n = 1.8492942346323266e-01, err = 1.2000000000000000e+01
+Adjoint test for block interpolation passed
+Adjoint test for block LatentDecoder passed
+Adjoint test for block ID passed
+CostJb   : Nonlinear Jb = 3.5844257229408800e+02
+CostFunction: Nonlinear J = 1.1499130581804179e+03
+DRPCGMinimizer: reduction in residual norm = 1.6679368133679912e-01
+CostFunction::addIncrement: Analysis: 
+  Valid time: 2010-01-01T12:00:00Z
+  Resolution = 40, 20, 2
+  Streamfunction         :  Min=-4.6873331738489479e+08, Max=9.7148622889664039e+07, RMS=1.7364950594512221e+08
+  Streamfunction LBC     :  Min=-4.0031613555457592e+08, Max=-0.0000000000000000e+00, RMS=2.0631821381632423e+08
+  Potential vorticity LBC:  Min=-6.7293786157197357e-04, Max=5.7902869607001021e-04, RMS=4.4639722241150535e-04
+CostJo   : Nonlinear Jo(Stream) = 4.2579891197174635e+02, nobs = 600, Jo/n = 7.0966485328624396e-01, err = 4.0000000000000000e+06
+CostJo   : Nonlinear Jo(Wind) = 2.9113165655973296e+02, nobs = 600, Jo/n = 4.8521942759955494e-01, err = 6.0000000000000000e+00
+CostJo   : Nonlinear Jo(WSpeed) = 4.8907626173513584e+01, nobs = 300, Jo/n = 1.6302542057837863e-01, err = 1.2000000000000000e+01
+CostJb   : Nonlinear Jb = 3.7081582834335290e+02
+CostFunction: Nonlinear J = 1.1366540230483458e+03

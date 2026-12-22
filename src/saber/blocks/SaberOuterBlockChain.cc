@@ -234,6 +234,10 @@ void SaberOuterBlockChain::testLastOuterBlock(
   activeOuterVars.intersection(activeVars);
   oops::Variables activeInnerVars = innerVars();
   activeInnerVars.intersection(activeVars);
+  if (activeInnerVars.size() == 0) {
+    // All inner variables are created by this block (e.g. LatentDecoder): test all of them
+    activeInnerVars = innerVars();
+  }
 
   // Adjoint test
   if (conf.getBool("adjoint test")) {

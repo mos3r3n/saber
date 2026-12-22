@@ -12,13 +12,22 @@ background error:
       adjoint test: true                # switch off once it passes
       saber central block:
         saber block name: ID            # latent variance is inside latent_b.ts
-      saber outer blocks:               # model side first
-      - saber block name: StdDev        # boundary taper: 1 inside, 0 at the edge
-        read:
-          model file:
-            filename: TAPER.nc
-            date: ANALYSIS_DATE
-            stream name: control
+      saber outer blocks:               # from the latent side to the model side
+      - saber block name: LatentDecoder
+        model path: latent_b.ts
+        latent geometry:
+          function space: StructuredColumns
+          partitioner: checkerboard
+          halo: 1
+          grid:
+            type: regional
+            nx: LATENT_NX
+            ny: LATENT_NY
+            dx: 36000.0
+            dy: 36000.0
+            lonlat(centre): [LON0, LAT0]
+            y_numbering: 1
+            projection: {type: mercator, longitude0: LON0}
       - saber block name: interpolation # 3 km network grid <-> MPAS cells
         inner geometry:
           function space: StructuredColumns
@@ -43,21 +52,12 @@ background error:
         - eastward_wind
         - northward_wind
         - air_pressure_at_surface
-      - saber block name: LatentDecoder
-        model path: latent_b.ts
-        latent geometry:
-          function space: StructuredColumns
-          partitioner: checkerboard
-          halo: 1
-          grid:
-            type: regional
-            nx: LATENT_NX
-            ny: LATENT_NY
-            dx: 36000.0
-            dy: 36000.0
-            lonlat(centre): [LON0, LAT0]
-            y_numbering: 1
-            projection: {type: mercator, longitude0: LON0}
+      - saber block name: StdDev        # boundary taper: 1 inside, 0 at the edge
+        read:
+          model file:
+            filename: TAPER.nc
+            date: ANALYSIS_DATE
+            stream name: control
   - weight:
       value: 0.8
     covariance:

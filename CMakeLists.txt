@@ -196,6 +196,11 @@ if( ENABLE_QUENCH )
     add_subdirectory( quench )
 endif()
 
+# Tests of the LatentDecoder block (independent of jedi-model-data)
+if( BUILD_TESTING AND Torch_FOUND )
+    add_subdirectory( test/latent )
+endif()
+
 ## Package Config
 ecbuild_install_project( NAME ${PROJECT_NAME} )
 

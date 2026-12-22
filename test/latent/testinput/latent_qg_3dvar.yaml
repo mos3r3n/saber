@@ -1,0 +1,111 @@
+cost function:
+  cost type: 3D-Var
+  time window:
+    begin: 2010-01-01T09:00:00Z
+    length: PT6H
+  analysis variables: [x]
+  geometry:
+    nx: 40
+    ny: 20
+    depths: [4500.0, 5500.0]
+  background:
+    date: 2010-01-01T12:00:00Z
+    filename: Data/forecast.fc.2009-12-31T00:00:00Z.P1DT12H.nc
+  background error:
+    covariance model: SABER
+    adjoint test: true
+    saber central block:
+      saber block name: ID
+    saber outer blocks:
+    - saber block name: LatentDecoder
+      model path: latent_qg.ts
+      latent geometry:
+        function space: StructuredColumns
+        partitioner: checkerboard
+        halo: 1
+        grid:
+          type: regional
+          nx: 20
+          ny: 12
+          dx: 2.0e6
+          dy: 1.0e6
+          lonlat(centre): [0.0, 43.29]
+          y_numbering: 1
+          projection: &projection
+            type: mercator
+            longitude0: 0.0
+    # The QG grid is passed to SABER as an unstructured mesh, like the MPAS one
+    - saber block name: interpolation
+      inner geometry:
+        function space: StructuredColumns
+        partitioner: checkerboard
+        halo: 1
+        grid:
+          type: regional
+          nx: 80
+          ny: 48
+          dx: 5.0e5
+          dy: 2.5e5
+          lonlat(centre): [0.0, 43.29]
+          y_numbering: 1
+          projection: *projection
+      forward interpolator: &interp
+        local interpolator type: oops unstructured grid interpolator
+        regional nn fill distance in km: 2000.0
+      inverse interpolator: *interp
+      state variables to inverse: [x]
+  observations:
+    observers:
+    - obs error:
+        covariance model: diagonal
+      obs operator:
+        obs type: Stream
+      obs space:
+        obsdatain:
+          obsfile: Data/truth.obs3d.nc
+        obsdataout:
+          obsfile: Data/latent_qg_3dvar.obs3d.nc
+        obs type: Stream
+    - obs error:
+        covariance model: diagonal
+      obs operator:
+        obs type: Wind
+      obs space:
+        obsdatain:
+          obsfile: Data/truth.obs3d.nc
+        obsdataout:
+          obsfile: Data/latent_qg_3dvar.obs3d.nc
+        obs type: Wind
+    - obs error:
+        covariance model: diagonal
+      obs operator:
+        obs type: WSpeed
+      obs space:
+        obsdatain:
+          obsfile: Data/truth.obs3d.nc
+        obsdataout:
+          obsfile: Data/latent_qg_3dvar.obs3d.nc
+        obs type: WSpeed
+variational:
+  minimizer:
+    algorithm: DRPCG
+  iterations:
+  - &iteration
+    gradient norm reduction: 1.0e-10
+    ninner: 10
+    geometry:
+      nx: 40
+      ny: 20
+      depths: [4500.0, 5500.0]
+  - *iteration
+final:
+  diagnostics:
+    departures: oman
+output:
+  datadir: Data
+  exp: latent_qg_3dvar
+  frequency: PT6H
+  type: an
+test:
+  reference filename: testref/latent_qg_3dvar.ref
+  float relative tolerance: 1.0e-4

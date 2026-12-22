@@ -1,0 +1,61 @@
+geometry:
+  function space: StructuredColumns
+  partitioner: checkerboard
+  halo: 1
+  grid: &fine
+    type: regional
+    nx: 32
+    ny: 24
+    dx: 9.0e3
+    dy: 9.0e3
+    lonlat(centre): [103.0, 1.5]
+    y_numbering: 1
+    projection: &projection
+      type: mercator
+      longitude0: 103.0
+  groups:
+  - variables: [air_temperature]
+    levels: 3
+  - variables: [air_pressure_at_surface]
+    levels: 1
+background:
+  date: 2010-01-01T12:00:00Z
+  state variables: &vars
+  - air_temperature
+  - air_pressure_at_surface
+  constant group-specific value:
+  - variables: [air_temperature]
+    constant value: 0.5
+  - variables: [air_pressure_at_surface]
+    constant value: 20.0
+background error:
+  covariance model: SABER
+  adjoint test: true
+  saber central block:
+    saber block name: ID
+  saber outer blocks:
+  - saber block name: LatentDecoder
+    model path: latent_quench.ts
+    latent geometry:
+      function space: StructuredColumns
+      partitioner: checkerboard
+      halo: 1
+      grid:
+        type: regional
+        nx: 8
+        ny: 6
+        dx: 3.6e4
+        dy: 3.6e4
+        lonlat(centre): [103.0, 1.5]
+        y_numbering: 1
+        projection: *projection
+dirac:
+  lon: [103.04]
+  lat: [1.54]
+  level: [2]
+  variable: [air_temperature]
+output dirac:
+  filepath: Data/latent_quench_MPI__dirac_%id%
+test:
+  reference filename: testref/latent_quench.ref
+  float relative tolerance: 1.0e-6

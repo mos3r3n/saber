@@ -1,0 +1,28 @@
+Input Dirac increment:
+- Valid time: 2010-01-01T12:00:00Z
+  Geometry: structured [768]
+  Fields:
+  - air_temperature (3 levels):
+    + min    = 0.0000000000000000e+00
+    + max    = 1.0000000000000000e+00
+    + mean   = 4.3402777777777775e-04
+    + stddev = 2.0833333333332878e-02
+  - air_pressure_at_surface (1 levels):
+    + min    = 0.0000000000000000e+00
+    + max    = 0.0000000000000000e+00
+Adjoint test for block LatentDecoder passed
+Adjoint test for block ID passed
+Covariance(SABER) * Increment:
+- Valid time: 2010-01-01T12:00:00Z
+  Geometry: structured [768]
+  Fields:
+  - air_temperature (3 levels):
+    + min    = 0.0000000000000000e+00
+    + max    = 6.8413396903496981e-01
+    + mean   = 3.5038440594436643e-02
+    + stddev = 9.8795145816446356e-02
+  - air_pressure_at_surface (1 levels):
+    + min    = -4.1048039773200671e+01
+    + max    = 0.0000000000000000e+00
+    + mean   = -2.4257382691457483e+00
+    + stddev = 6.7974358796306298e+00
