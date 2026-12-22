@@ -109,7 +109,8 @@ LatentDecoder::LatentDecoder(const oops::GeometryData & outerGeometryData,
     names.push_back(static_cast<char>(c));
   }
 
-  // Channel order comes from the file; it must cover exactly the outer variables
+  // Channel order comes from the file. Outer variables unknown to the network (for example
+  // hydrometeors) get zero covariance here, leaving them to other hybrid components.
   std::stringstream ss(names);
   std::string name;
   for (size_t jj = 0; std::getline(ss, name, ','); ++jj) {
@@ -123,9 +124,12 @@ LatentDecoder::LatentDecoder(const oops::GeometryData & outerGeometryData,
     }
     channelVars_.push_back(outerVars[name]);
   }
-  if (channelVars_.size() != outerVars.size()) {
-    throw eckit::UserError("LatentDecoder: some increment variables are not in the network",
-                           Here());
+  for (const auto & var : outerVars) {
+    if (!channelVars_.has(var.name())) {
+      zeroVars_.push_back(var);
+      oops::Log::info() << "Info     : LatentDecoder: no covariance for " << var.name()
+                        << std::endl;
+    }
   }
 
   // Latent grid
@@ -162,6 +166,13 @@ void LatentDecoder::multiply(oops::FieldSet3D & fset) const {
   std::vector<double> v = gather(*innerGeomData_, innerVars_, fset);
   if (outerGeometryData_.comm().rank() == root) v = net_->forward(v);
   fset.fieldSet() = scatter(outerGeometryData_, channelVars_, v);
+  for (const auto & var : zeroVars_) {
+    atlas::Field field = outerGeometryData_.functionSpace().createField<double>(
+      atlas::option::name(var.name()) | atlas::option::levels(var.getLevels()));
+    atlas::array::make_view<double, 2>(field).assign(0.0);
+    field.metadata().set("interp_type", "default");
+    fset.fieldSet().add(field);
+  }
   oops::Log::trace() << classname() << "::multiply done" << std::endl;
 }
 

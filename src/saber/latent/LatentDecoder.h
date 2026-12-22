@@ -83,6 +83,7 @@ class LatentDecoder : public SaberOuterBlockBase {
   std::unique_ptr<oops::GeometryData> innerGeomData_;
   oops::Variables innerVars_;
   oops::Variables channelVars_;  // outer variables in the network's channel order
+  oops::Variables zeroVars_;     // outer variables the network does not know
   std::unique_ptr<Network> net_;
 };
 

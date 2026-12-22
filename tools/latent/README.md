@@ -15,6 +15,8 @@ Run `export` with the same PyTorch version.
 
 ## Notes
 - Requires `state variables to inverse` in the `interpolation` block; without it xb is not regridded.
+- Analysis variables that are not in the network (e.g. hydrometeors) get zero covariance from
+  this block; another hybrid component must supply theirs.
 - The network runs on MPI rank 0 (fields are gathered and scattered). SABER links CPU libtorch only.
 - `single precision: true` is faster, but may fail strict adjoint tests.
 - No reference-based ctest is included yet.
