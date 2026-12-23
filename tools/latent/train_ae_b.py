@@ -560,6 +560,15 @@ def show_case(a, d, p, where, dx, inc, ine, variables, dx_km):
     print(f"  wrote {os.path.join(a.out, 'case.png')}")
 
 
+def edge_taper(ny, nx, dx, width):
+    """1 inside, falling smoothly to 0 at the grid edge over `width` metres."""
+    def ramp(n):
+        i = torch.arange(n, dtype=torch.float64)
+        dist = (torch.minimum(i, n - 1 - i) + 0.5) * dx
+        return 0.5 * (1 - torch.cos(math.pi * (dist / width).clamp(max=1.0)))
+    return (ramp(ny)[:, None] * ramp(nx)).float()[None, None]
+
+
 class Bundle(nn.Module):
     """Everything the SABER LatentDecoder block needs, in physical units.
 
@@ -567,13 +576,14 @@ class Bundle(nn.Module):
     decode: latent -> fine grid. Only its Jacobian is used, so the mean is left out.
     The fine grid is the network grid refined by `average` (see regrid_mpas.py).
     """
-    def __init__(self, enc, dec, d, bz, avg, names, levels):
+    def __init__(self, enc, dec, d, bz, avg, names, levels, taper):
         super().__init__()
         self.enc, self.dec, self.avg = enc, dec, avg
         self.register_buffer("s", d.static()[None].clone())
         self.register_buffer("mean", d.mean[None].clone())
         self.register_buffer("std", d.std[None].clone())
         self.register_buffer("bz", bz[None].clone())
+        self.register_buffer("taper", taper)                # on the fine grid
         self.register_buffer("shape", torch.tensor(
             [d.nc, d.ny * avg, d.nx * avg, bz.shape[0], bz.shape[1], bz.shape[2]]))
         self.register_buffer("names", torch.tensor(list(",".join(names).encode())))
@@ -589,7 +599,7 @@ class Bundle(nn.Module):
         if self.avg > 1:
             y = F.interpolate(y, scale_factor=float(self.avg), mode="bilinear",
                               align_corners=False)
-        return y
+        return y * self.taper
 
 
 def cmd_export(a):
@@ -610,7 +620,15 @@ def cmd_export(a):
     if sum(levels) != d.nc:
         raise SystemExit("grid.json does not match the number of channels in states.npy")
     bz = torch.from_numpy(np.load(os.path.join(a.out, "bz_std.npy")))
-    b = Bundle(enc, dec, d, bz, avg, names, levels).eval()
+    taper = torch.ones(1, 1, 1, 1)
+    if a.taper > 0:
+        if "dx" not in g:
+            raise SystemExit("--taper needs dx in grid.json")
+        taper = edge_taper(d.ny * avg, d.nx * avg, g["dx"] / avg, a.taper * 1000)
+        if float(taper.max()) < 1:
+            raise SystemExit("--taper is wider than half the grid")
+        print(f"B falls to zero over the outer {a.taper:g} km of the grid")
+    b = Bundle(enc, dec, d, bz, avg, names, levels, taper).eval()
     for p in b.parameters():
         p.requires_grad_(False)
     x = d.state(d.split["test"][0], 0)[None] * d.std + d.mean
@@ -657,6 +675,8 @@ def main():
                    help="Bz: 0 = one variance per channel, 1 = fully local")
     p.add_argument("--eof-samples", type=int, default=8000)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--taper", type=float, default=0.0,
+                   help="export: width in km over which B falls to zero at the grid edge")
     p.add_argument("--case", type=int, nargs=3, metavar=("TIME", "MEMBER1", "MEMBER2"),
                    help="check: indices of the case to map, e.g. a known convective event "
                         "(default: strongest small-scale differences in the test block)")

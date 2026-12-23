@@ -52,12 +52,6 @@ background error:
         - eastward_wind
         - northward_wind
         - air_pressure_at_surface
-      - saber block name: StdDev        # boundary taper: 1 inside, 0 at the edge
-        read:
-          model file:
-            filename: TAPER.nc
-            date: ANALYSIS_DATE
-            stream name: control
   - weight:
       value: 0.8
     covariance:
