@@ -559,7 +559,7 @@ def cmd_check(a):
               f"range {sp.min():.2f}-{sp.max():.2f}")
         if ra > 0.97 * re and not getattr(a, "eof_only", False):
             print("NOTE: the network does not clearly beat EOFs on independent times; prefer the "
-                  "EOF model (rerun train with --steps 0, then bz, check, export)")
+                  "EOF model (rerun train with --steps 0, then bz, corr, flow, check, export)")
         np.savez(os.path.join(a.out, "check.npz"), increment_error=r,
                  increment_error_eof=(eof / tot).sqrt().cpu().numpy(), spread_ratio=sp,
                  band_edges=np.array(bands.edges) * h, **{f"power_{k}": v for k, v in pw.items()})
@@ -1327,8 +1327,8 @@ def main():
     p.add_argument("--corr", choices=["auto", "none", "channel", "full"], default="auto",
                    help="which horizontal correlation to use; auto = the one `corr` found best")
     p.add_argument("--reach", type=int, default=20,
-                   help="corr: distance in latent cells where the correlation reaches zero; it is "
-                        "used unchanged up to half of this")
+                   help="corr: largest distance of the correlation in latent cells; it is "
+                        "damped smoothly, to 0.8 at 0.4 and 0.25 at the full distance")
     p.add_argument("--link", type=int, default=6,
                    help="corr: reach in latent cells of the links between different channels")
     p.add_argument("--time", type=int, default=0, help="cycle: time index in --data")
