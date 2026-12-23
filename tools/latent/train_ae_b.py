@@ -96,9 +96,11 @@ class Encoder(nn.Module):
 
 class Decoder(nn.Module):
     """No skip connections from the encoder: everything passes through z."""
-    def __init__(self, nc, ns, width, nz):
+    def __init__(self, nc, ns, width, nz, overlap=1):
         super().__init__()
-        self.eof = nn.Conv2d(nz, nc * DOWN ** 2, 1, bias=False)
+        # overlap 3: every block also sees the 8 neighbouring latent points, see fit_overlap
+        self.eof = nn.Conv2d(nz, nc * DOWN ** 2, overlap, padding=overlap // 2,
+                             padding_mode="replicate", bias=False)
         self.pre = nn.Conv2d(nz, nz, 1, bias=False)      # inverse of encoder.post
         nn.init.dirac_(self.pre.weight)
         self.pre.weight.requires_grad_(False)
@@ -209,7 +211,7 @@ def perturbations(d, name, per_time):
 
 def models(a, d, load="final.pt"):
     enc = Encoder(d.nc, d.s.shape[0], a.width, a.latent)
-    dec = Decoder(d.nc, d.s.shape[0], a.width, a.latent)
+    dec = Decoder(d.nc, d.s.shape[0], a.width, a.latent, a.overlap)
     if load:
         ck = torch.load(os.path.join(a.out, load), map_location="cpu", weights_only=True)
         enc.load_state_dict(ck["enc"])
@@ -266,7 +268,31 @@ def set_eof(enc, dec, d, V, sd):
     e = d.eof_err[0, :, 0, 0].cpu().repeat_interleave(DOWN ** 2)      # pixel_unshuffle order
     with torch.no_grad():
         enc.eof.weight.copy_((V / sd / e[:, None]).T[..., None, None])
-        dec.eof.weight.copy_((V * sd * e[:, None])[..., None, None])
+        dec.eof.weight.zero_()
+        k = dec.eof.weight.shape[-1] // 2
+        dec.eof.weight[:, :, k, k] = V * sd * e[:, None]
+
+
+def fit_overlap(a, d, enc, dec):
+    """Replace the block-by-block EOF reconstruction by the best linear one that also uses the
+    neighbouring latent points (least squares). This removes most of the steps between blocks."""
+    k = dec.eof.weight.shape[-1]
+    rng = np.random.default_rng(2)
+    tr = perturbations(d, "train", d.nm)
+    tr = [tr[q] for q in rng.permutation(len(tr))[:400]]
+    zz = zx = 0.0
+    with torch.no_grad():
+        for p in tr:
+            dx = d.batch([p])[1]
+            z = enc.eof(F.pixel_unshuffle(dx, DOWN))
+            z = F.unfold(F.pad(z, (k // 2,) * 4, mode="replicate"), k)[0].double()    # [c k k, cell]
+            y = patches(dx / d.eof_err).double()
+            zz, zx = zz + z @ z.T, zx + z @ y
+        ridge = 1e-4 * zz.diagonal().mean() * torch.eye(len(zz), dtype=zz.dtype, device=zz.device)
+        w = torch.linalg.solve(zz + ridge, zx).T                                  # [out, c k k]
+        e = d.eof_err[0, :, 0, 0].repeat_interleave(DOWN ** 2).double()
+        dec.eof.weight.copy_((w * e[:, None]).reshape(dec.eof.weight.shape))
+    print(f"decoder uses {k}x{k} latent points, fitted to {len(tr)} perturbations")
 
 
 def losses(enc, dec, d, xb, dx, s):
@@ -282,6 +308,8 @@ def cmd_train(a):
     d = Data(a)
     enc, dec = models(a, d, load=None)
     set_eof(enc, dec, d, *fit_eof(a, d))
+    if a.overlap > 1:
+        fit_overlap(a, d, enc, dec)
     lin = [enc.eof.weight, dec.eof.weight]
     net = [p for m in (enc.net, dec.inp, dec.up, dec.mix, dec.out) for p in m.parameters()]
     params = lin + net
@@ -305,7 +333,7 @@ def cmd_train(a):
                    os.path.join(a.out, "best.pt"))
         with open(os.path.join(a.out, "config.json"), "w") as fh:
             json.dump({"width": a.width, "latent": a.latent, "eof_only": a.steps == 0,
-                   "surface_weight": a.surface_weight}, fh)
+                   "surface_weight": a.surface_weight, "overlap": a.overlap}, fh)
 
     start = best = validate()[1]
     save()
@@ -448,6 +476,7 @@ def cmd_check(a):
     enc, dec = models(a, d)
     V = fit_eof(a, d)[0].to(a.device)
     bz = torch.from_numpy(np.load(os.path.join(a.out, "bz_std.npy")))[None].to(a.device)
+    corr = load_correlation(a, d)[0].to(a.device)
     dx_km, variables = grid_info(a, d)
     bands = Bands(d.ny, d.nx, a.device)
     box = min(8 * DOWN, d.ny, d.nx) // 4 * 4
@@ -480,7 +509,7 @@ def cmd_check(a):
             ae += ((inc - dx) ** 2).mean((0, 2, 3))
             eof += ((ine - dx) ** 2).mean((0, 2, 3))
             tot += (dx ** 2).mean((0, 2, 3))
-            fake += (jvp(f, (zb,), (bz * torch.randn_like(zb),))[1] ** 2).mean((0, 2, 3))
+            fake += (jvp(f, (zb,), (bz * corr(torch.randn_like(zb)),))[1] ** 2).mean((0, 2, 3))
             q, qa, qe = dx / d.err, inc / d.err, ine / d.err
             for k, v in zip(pw, (q, qa, qe, qa - q, qe - q)):
                 pw[k] = pw[k] + bands(v).double().cpu().numpy()
@@ -626,20 +655,36 @@ class LatentCorrelation(nn.Module):
         return F.conv2d(w, self.kernel, padding=self.pad, groups=self.groups) * self.scale
 
 
+def load_correlation(a, d):
+    """U from corr.npz (identity if there is none) and its kind."""
+    f = os.path.join(a.out, "corr.npz")
+    if not os.path.exists(f):
+        return nn.Identity(), "missing"
+    if os.path.getmtime(f) < os.path.getmtime(os.path.join(a.out, "final.pt")):
+        raise SystemExit("corr.npz is older than final.pt: run `corr` again")
+    with np.load(f) as q:
+        kind = str(q["chosen"])
+        if kind == "none":
+            return nn.Identity(), kind
+        return LatentCorrelation(torch.from_numpy(q["kernel"]), d.ny // DOWN, d.nx // DOWN), kind
+
+
 def lag_correlation(a, d, enc, bz, name, size):
     """Mean product of latent perturbations, [c, c, lag y, lag x] on a size x size FFT grid."""
     ly, lx = d.ny // DOWN, d.nx // DOWN
-    acc, n = 0.0, 0
+    acc, n = torch.zeros(size * (size // 2 + 1), a.latent, a.latent, dtype=torch.complex64), 0
     for t in d.split[name]:
         z = []
         for m in range(d.nm):
             xb, dx, s = d.batch([(t, m, False, None)])
             z.append((enc(xb + dx, s) - enc(xb, s))[0] / bz * math.sqrt(d.unbias))
         f = torch.fft.rfft2(torch.stack(z), s=(size, size)).flatten(2).permute(2, 1, 0)
-        acc, n = acc + (f @ f.conj().transpose(1, 2)).cpu(), n + d.nm        # [k, c, c]
+        for i in range(0, len(f), 256):                                      # [k, c, c]
+            acc[i:i + 256] += (f[i:i + 256] @ f[i:i + 256].conj().transpose(1, 2)).cpu()
+        n += d.nm
     c = a.latent
-    r = torch.fft.irfft2(acc.permute(1, 2, 0).reshape(c, c, size, size // 2 + 1),
-                         s=(size, size)) / n
+    r = torch.stack([torch.fft.irfft2(acc[:, i].T.reshape(c, size, size // 2 + 1),
+                                      s=(size, size)) for i in range(c)]) / n
     one = torch.fft.rfft2(torch.ones(ly, lx, dtype=torch.float64), s=(size, size))
     count = torch.fft.irfft2(one.abs() ** 2, s=(size, size)).round().clamp_min(1)
     return r / count.to(r.dtype)
@@ -655,20 +700,24 @@ def root_kernel(r, reach):
     q2 = q.clamp(min=1.0)
     far = (4 - 5 * q2 + 5 / 3 * q2 ** 2 + 5 / 8 * q2 ** 3 - q2 ** 4 / 2 + q2 ** 5 / 12
            - 2 / (3 * q2))
-    r = r * torch.where(q <= 1, near, far).clamp_min(0)
+    damp = torch.where(q <= 1, near, far).clamp_min(0).to(r.dtype)
     full = r.shape[1] == c and c > 1
-    s = torch.fft.rfft2(r).flatten(2).permute(2, 0, 1)                       # [k, c, c or 1]
-    if full:
-        w, v = torch.linalg.eigh((s + s.conj().transpose(1, 2)) / 2)
-        lost = float(-w.clamp(max=0).sum() / w.clamp(min=0).sum())
-        s = (v * w.clamp_min(0).sqrt()[:, None]) @ v.conj().transpose(1, 2)
+    s = torch.stack([torch.fft.rfft2(b * damp).flatten(1) for b in r]).permute(2, 0, 1)
+    if full:                                                                 # s: [k, c, c or 1]
+        neg = pos = 0.0
+        s = s.contiguous()
+        for i in range(len(s)):                      # one wavenumber at a time to save memory
+            w, v = torch.linalg.eigh((s[i] + s[i].conj().T) / 2)
+            neg, pos = neg - float(w.clamp(max=0).sum()), pos + float(w.clamp(min=0).sum())
+            s[i] = (v * w.clamp_min(0).sqrt()) @ v.conj().T
+        lost = neg / pos
     else:
         w = s.real
         lost = float(-w.clamp(max=0).sum() / w.clamp(min=0).sum())
         s = w.clamp_min(0).sqrt().to(s.dtype)
-    g = torch.fft.irfft2(s.permute(1, 2, 0).reshape(c, -1, size, size // 2 + 1), s=(size, size))
-    g = torch.roll(g, (reach, reach), (2, 3))[:, :, :2 * reach + 1, :2 * reach + 1]
-    g = g.double()
+    g = torch.stack([torch.roll(torch.fft.irfft2(s[:, i].T.reshape(-1, size, size // 2 + 1),
+                                                 s=(size, size)), (reach, reach), (1, 2))
+                     [:, :2 * reach + 1, :2 * reach + 1] for i in range(c)]).double()
     if full:                                                    # exact unit covariance at lag 0
         w, v = torch.linalg.eigh(torch.einsum("abyx,cbyx->ac", g, g))
         g = torch.einsum("ac,cbyx->abyx", (v * w.clamp_min(1e-8).rsqrt()) @ v.T, g)
@@ -887,18 +936,11 @@ def cmd_export(a):
         if float(taper.max()) < 1:
             raise SystemExit("--taper is wider than half the grid")
         print(f"B falls to zero over the outer {a.taper:g} km of the grid")
-    f = os.path.join(a.out, "corr.npz")
-    corr = nn.Identity()
-    if os.path.exists(f) and os.path.getmtime(f) < os.path.getmtime(os.path.join(a.out, "final.pt")):
-        raise SystemExit("corr.npz is older than final.pt: run `corr` again")
-    if os.path.exists(f):
-        with np.load(f) as q:
-            kind = str(q["chosen"])
-            if kind != "none":
-                corr = LatentCorrelation(torch.from_numpy(q["kernel"]), d.ny // DOWN, d.nx // DOWN)
-        print(f"horizontal correlation: {kind}")
-    else:
+    corr, kind = load_correlation(a, d)
+    if kind == "missing":
         print("WARNING: no corr.npz, latent points are treated as independent. Run `corr` first")
+    else:
+        print(f"horizontal correlation: {kind}")
     b = Bundle(enc, dec, d, bz, avg, names, levels, taper, corr).eval()
     for p in b.parameters():
         p.requires_grad_(False)
@@ -947,6 +989,8 @@ def main():
     p.add_argument("--surface-weight", type=float, default=1.0,
                    help="train: weight of single-level variables (surface pressure) in the EOFs, "
                         "in units of one model level")
+    p.add_argument("--overlap", type=int, choices=[1, 3], default=3,
+                   help="train: latent points per direction used for one block; 1 = separate blocks")
     p.add_argument("--eof-samples", type=int, default=8000)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--taper", type=float, default=0.0,
@@ -966,6 +1010,7 @@ def main():
         a.width, a.latent = c["width"], c["latent"]
         a.eof_only = c.get("eof_only", False)
         a.surface_weight = c.get("surface_weight", 1.0)
+        a.overlap = c.get("overlap", 1)
     globals()["cmd_" + a.cmd](a)
 
 
