@@ -638,21 +638,34 @@ def edge_taper(ny, nx, dx, width):
 class LatentCorrelation(nn.Module):
     """U: white noise -> latent field with unit variance and correlation U U^T.
 
-    A convolution with a symmetric square root of the ensemble's latent correlation. With
-    kernel [c, c, k, k] neighbouring points of different channels are correlated too, with
-    [c, 1, k, k] each channel only with itself.
+    short [c, c, k, k]: links between channels, which reach only a few cells
+    long  [c, 1, l, l]: the correlation of every channel with itself, far reaching
+    mix   [c, c]:       makes the channels exactly uncorrelated at the same point
+    Splitting it this way keeps long distances affordable. short None: channels independent.
     """
-    def __init__(self, kernel, ny, nx):
+    def __init__(self, short, long, mix, ny, nx):
         super().__init__()
-        self.groups = kernel.shape[0] if kernel.shape[1] == 1 else 1
-        self.pad = kernel.shape[-1] // 2
-        self.register_buffer("kernel", kernel.float())
-        inside = F.conv2d(torch.ones(1, kernel.shape[1], ny, nx, dtype=kernel.dtype),
-                          (kernel ** 2), padding=self.pad)            # variance near the edges
-        self.register_buffer("scale", inside.clamp_min(1e-6).rsqrt().float())
+        c, self.pad = len(long), long.shape[-1] // 2
+        short = torch.eye(c, dtype=long.dtype)[..., None, None] if short is None else short
+        self.wide = self.pad + short.shape[-1] // 2
+        self.register_buffer("short", short.float())
+        self.register_buffer("long", long.float())
+        self.register_buffer("mix", mix.float()[..., None, None])
+        # variance near the edges, from the squared product of the two convolutions
+        n = 2 * self.wide + 1
+        fl = torch.fft.rfft2(long[:, 0].float(), s=(n, n))
+        fs = torch.stack([torch.fft.rfft2(s.float(), s=(n, n)) for s in short])
+        g = torch.stack([(torch.fft.irfft2(fs[a] * fl[a], s=(n, n)) ** 2).sum(0) for a in range(c)])
+        my, mx = ny + n - 1, nx + n - 1                         # correlation with a field of ones
+        one = torch.fft.rfft2(torch.ones(ny, nx), s=(my, mx))
+        var = torch.fft.irfft2(torch.fft.rfft2(g.flip(1, 2), s=(my, mx)) * one, s=(my, mx))
+        var = var[None, :, self.wide:self.wide + ny, self.wide:self.wide + nx]
+        self.register_buffer("scale", var.clamp_min(1e-6).rsqrt())
 
     def forward(self, w):
-        return F.conv2d(w, self.kernel, padding=self.pad, groups=self.groups) * self.scale
+        y = F.conv2d(w, self.short, padding=self.wide)
+        y = F.conv2d(y, self.long, groups=self.long.shape[0])
+        return F.conv2d(y * self.scale, self.mix)
 
 
 def load_correlation(a, d):
@@ -666,7 +679,15 @@ def load_correlation(a, d):
         kind = str(q["chosen"])
         if kind == "none":
             return nn.Identity(), kind
-        return LatentCorrelation(torch.from_numpy(q["kernel"]), d.ny // DOWN, d.nx // DOWN), kind
+        if "kernel" in q:                                         # file of an older version
+            k = torch.from_numpy(q["kernel"])
+            one = torch.ones(len(k), 1, 1, 1, dtype=k.dtype)
+            parts = (None, k) if k.shape[1] == 1 else (k, one)
+            mix = torch.eye(len(k), dtype=k.dtype)
+        else:
+            parts = [torch.from_numpy(q[n]) if q[n].size else None for n in ("short", "long")]
+            mix = torch.from_numpy(q["mix"])
+        return LatentCorrelation(*parts, mix, d.ny // DOWN, d.nx // DOWN), kind
 
 
 def lag_correlation(a, d, enc, bz, name, size):
@@ -690,41 +711,55 @@ def lag_correlation(a, d, enc, bz, name, size):
     return r / count.to(r.dtype)
 
 
-def root_kernel(r, reach):
-    """Square-root kernel of the lag correlation r, which is damped to zero at `reach` cells."""
+def root_kernels(r, reach, link):
+    """Kernels (short, long, mix) of a square root of the lag correlation r [c, c, y, x].
+
+    r is used as it is up to reach / 2 cells and falls to zero at `reach`. In spectral space
+    r = P^(1/2) R P^(1/2), with P the spectra of the channels and R their coherence. P^(1/2)
+    gives `long`, R^(1/2) gives `short`, cut at `link` cells. link None: channels independent.
+    """
     c, size = r.shape[0], r.shape[-1]
     k = torch.fft.fftfreq(size, 1 / size)
-    q = ((k[:, None] ** 2 + k ** 2).sqrt() / reach * 2).clamp(max=2.0)       # Gaspari-Cohn
-    q1 = q.clamp(max=1.0)
-    near = 1 - 5 / 3 * q1 ** 2 + 5 / 8 * q1 ** 3 + q1 ** 4 / 2 - q1 ** 5 / 4
-    q2 = q.clamp(min=1.0)
-    far = (4 - 5 * q2 + 5 / 3 * q2 ** 2 + 5 / 8 * q2 ** 3 - q2 ** 4 / 2 + q2 ** 5 / 12
-           - 2 / (3 * q2))
-    damp = torch.where(q <= 1, near, far).clamp_min(0).to(r.dtype)
-    full = r.shape[1] == c and c > 1
-    s = torch.stack([torch.fft.rfft2(b * damp).flatten(1) for b in r]).permute(2, 0, 1)
-    if full:                                                                 # s: [k, c, c or 1]
-        neg = pos = 0.0
-        s = s.contiguous()
-        for i in range(len(s)):                      # one wavenumber at a time to save memory
-            w, v = torch.linalg.eigh((s[i] + s[i].conj().T) / 2)
-            neg, pos = neg - float(w.clamp(max=0).sum()), pos + float(w.clamp(min=0).sum())
-            s[i] = (v * w.clamp_min(0).sqrt()) @ v.conj().T
-        lost = neg / pos
-    else:
-        w = s.real
-        lost = float(-w.clamp(max=0).sum() / w.clamp(min=0).sum())
-        s = w.clamp_min(0).sqrt().to(s.dtype)
-    g = torch.stack([torch.roll(torch.fft.irfft2(s[:, i].T.reshape(-1, size, size // 2 + 1),
-                                                 s=(size, size)), (reach, reach), (1, 2))
-                     [:, :2 * reach + 1, :2 * reach + 1] for i in range(c)]).double()
-    if full:                                                    # exact unit covariance at lag 0
-        w, v = torch.linalg.eigh(torch.einsum("abyx,cbyx->ac", g, g))
-        g = torch.einsum("ac,cbyx->abyx", (v * w.clamp_min(1e-8).rsqrt()) @ v.T, g)
-    else:
-        g = g / g.pow(2).sum((1, 2, 3), keepdim=True).sqrt()
-    # conv2d correlates instead of convolving; the kernel at (-y, -x) is the convolution
-    return g.flip(2, 3).contiguous(), lost
+    q = ((k[:, None] ** 2 + k ** 2).sqrt() / reach * 2 - 1).clamp(0, 1)
+    damp = (0.5 * (1 + torch.cos(math.pi * q))).to(r.dtype)
+    shape = (size, size // 2 + 1)
+
+    def window(s, h):                                   # [n, k] -> lags -h..h, [n, 2h+1, 2h+1]
+        g = torch.fft.irfft2(s.reshape(-1, *shape), s=(size, size))
+        return torch.roll(g, (h, h), (1, 2))[:, :2 * h + 1, :2 * h + 1].double()
+
+    own = torch.fft.rfft2(r.diagonal().permute(2, 0, 1) * damp).real.flatten(1)            # [c, k]
+    lost = float(-own.clamp(max=0).sum() / own.clamp(min=0).sum())
+    own = own.clamp_min(0)
+    long = window(own.sqrt().to(torch.complex64), reach)[:, None]
+    long = long / long.pow(2).sum((1, 2, 3), keepdim=True).sqrt()
+    if link is None:
+        return (None, long.flip(2, 3).contiguous(), torch.eye(c, dtype=torch.float64)), lost
+    s = torch.stack([torch.fft.rfft2(b * damp).flatten(1) for b in r]).permute(2, 0, 1).contiguous()
+    neg = pos = 0.0
+    for i in range(len(s)):                              # one wavenumber at a time to save memory
+        n = (own[:, i] + 1e-3 * own.mean(1)).rsqrt()
+        w, v = torch.linalg.eigh((s[i] + s[i].conj().T) / 2 * n[:, None] * n)
+        neg, pos = neg - float(w.clamp(max=0).sum()), pos + float(w.clamp(min=0).sum())
+        s[i] = (v * w.clamp_min(0).sqrt()) @ v.conj().T
+    short = torch.stack([window(s[:, a].T, link) for a in range(c)])
+    del s
+    # covariance at the same point of what the two convolutions give -> mix
+    fl = torch.fft.rfft2(long[:, 0].float(), s=(size, size)).flatten(1)
+    fs = torch.stack([torch.fft.rfft2(b.float(), s=(size, size)).flatten(1) for b in short])
+    twice = torch.full(shape, 2.0)
+    twice[:, 0] = 1.0
+    if size % 2 == 0:
+        twice[:, -1] = 1.0
+    twice, cov = twice.flatten(), 0.0
+    for i in range(fs.shape[2]):
+        u = fs[:, :, i] * fl[:, i, None]
+        cov = cov + (twice[i] * (u @ u.conj().T)).real.double()
+    cov = cov / cov.diagonal().sqrt()[:, None] / cov.diagonal().sqrt()
+    w, v = torch.linalg.eigh(cov)
+    mix = (v * w.clamp_min(1e-6).rsqrt()) @ v.T
+    # conv2d correlates instead of convolving, hence the flips
+    return (short.flip(2, 3).contiguous(), long.flip(2, 3).contiguous(), mix), neg / pos
 
 
 def distance_correlation(q, lags):
@@ -754,7 +789,7 @@ def cmd_corr(a):
     bz = torch.from_numpy(np.load(os.path.join(a.out, "bz_std.npy"))).to(a.device)
     ly, lx = d.ny // DOWN, d.nx // DOWN
     reach = min(a.reach, min(ly, lx) // 2 - 1)
-    size = 2 ** math.ceil(math.log2(max(ly, lx) + reach + 1))
+    size = math.ceil((max(ly, lx) + reach + 1) / 8) * 8
     dx_km, variables = grid_info(a, d)
     h = dx_km or 1.0
     unit = "km" if dx_km else "dx"
@@ -770,12 +805,14 @@ def cmd_corr(a):
         cross = float(1 - (x1.diagonal() ** 2).sum() / (x1 ** 2).sum())
         print(f"share of neighbour correlation that links different channels: {cross:.0%}")
         kernels = {}
-        for name, q in (("channel", own[:, None]), ("full", r)):
-            kernels[name], lost = root_kernel(q, reach)
-            print(f"{name:8s} kernel {tuple(kernels[name].shape)}, negative part removed {lost:.1%}")
+        for name, link in (("channel", None), ("full", min(a.link, reach))):
+            kernels[name], lost = root_kernels(r, reach, link)
+            print(f"{name:8s} reach {reach * DOWN * h:g} {unit}"
+                  + (f", links between channels {link * DOWN * h:g} {unit}" if link else "")
+                  + f", negative part removed {lost:.1%}", flush=True)
         ops = {"none": lambda w: w}
         for name, g in kernels.items():
-            ops[name] = LatentCorrelation(g, ly, lx).to(a.device)
+            ops[name] = LatentCorrelation(*g, ly, lx).to(a.device)
 
         # samples of B against the ensemble on test times
         lags = [k for k in (1, 2, 4, 8, 12, 20, 32) if k < min(d.ny, d.nx) // 3]
@@ -840,7 +877,8 @@ def cmd_corr(a):
         best = "channel"                                        # not worth the larger kernel
     print(f"chosen: {best}" + ("" if a.corr == "auto" else " (set by --corr)"))
     np.savez(os.path.join(a.out, "corr.npz"), chosen=best, near=near.numpy(), lags=np.array(lags) * h,
-             kernel=kernels[best].numpy() if best != "none" else np.zeros(0),
+             **{n: k.numpy().astype("f4") if k is not None else np.zeros(0)
+                for n, k in zip(("short", "long", "mix"), kernels.get(best, ()))},
              **{f"distance_{n}": dc[n].numpy() for n in names},
              **{f"power_{n}": pw[n].numpy() for n in names})
     show_samples(a, d, show, variables, h, unit)
@@ -997,8 +1035,11 @@ def main():
                    help="export: width in km over which B falls to zero at the grid edge")
     p.add_argument("--corr", choices=["auto", "none", "channel", "full"], default="auto",
                    help="corr: which horizontal correlation to use")
-    p.add_argument("--reach", type=int, default=8,
-                   help="corr: distance in latent cells where the correlation reaches zero")
+    p.add_argument("--reach", type=int, default=20,
+                   help="corr: distance in latent cells where the correlation reaches zero; it is "
+                        "used unchanged up to half of this")
+    p.add_argument("--link", type=int, default=6,
+                   help="corr: reach in latent cells of the links between different channels")
     p.add_argument("--case", type=int, nargs=2, metavar=("TIME", "MEMBER"),
                    help="check: indices of the case to map, e.g. a known convective event "
                         "(default: strongest small scales in the test block)")
