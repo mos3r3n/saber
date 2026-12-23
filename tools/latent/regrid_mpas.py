@@ -30,12 +30,14 @@ Mesh files need: latCell, lonCell, zgrid; the target mesh also needs ter, landma
 """
 import argparse
 import json
+import multiprocessing
 import os
 from datetime import datetime, timedelta
 
 import netCDF4
 import numpy as np
 from numpy.lib.format import open_memmap
+from scipy.sparse import csr_matrix
 from scipy.spatial import Delaunay, cKDTree
 
 R = 6371229.0            # Earth radius in both MPAS and Atlas
@@ -73,11 +75,13 @@ class Interp:
         self.i[self.outside] = nn[self.outside, None]
         self.w[self.outside] = [1.0, 0.0, 0.0]
         self.far = float(dist[self.outside].max()) if self.outside.any() else 0.0
+        n = len(tgt)
+        self.op = csr_matrix((self.w.ravel(), self.i.ravel(), np.arange(0, 3 * n + 1, 3)),
+                             shape=(n, len(src)))
 
     def __call__(self, a):
         """[cell, ...] (already subset with .keep) -> [point, ...]"""
-        w = self.w.reshape(self.w.shape + (1,) * (a.ndim - 1))
-        return (a[self.i] * w).sum(1)
+        return self.op @ a
 
 
 def read(nc, name, keep):
@@ -112,6 +116,10 @@ def vinterp(a, k, w):
     return (1 - w) * np.take_along_axis(a, k, 1) + w * np.take_along_axis(a, k + 1, 1)
 
 
+def call_one_file(f):
+    return one_file(f)          # set in main() before the workers start
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -121,6 +129,7 @@ def main():
     p.add_argument("--members", type=int, required=True)
     p.add_argument("--skip-missing", action="store_true",
                    help="leave out cycles with missing or truncated files instead of stopping")
+    p.add_argument("--workers", type=int, default=1, help="members processed at the same time")
     p.add_argument("--first-member", type=int, default=1)
     p.add_argument("--every", type=int, default=6, help="hours between cycles")
     p.add_argument("--lead", type=int, default=6, help="forecast length in hours")
@@ -159,7 +168,8 @@ def main():
     zs, ter_s = 0.5 * (zi[:, :-1] + zi[:, 1:]), zi[:, 0]
 
     with netCDF4.Dataset(a.tgt_mesh or a.src_mesh) as t:
-        ht = Interp(*merc(np.degrees(t["lonCell"][:]), np.degrees(t["latCell"][:]), a.lon0), xt, yt)
+        ht = Interp(*merc(np.degrees(t["lonCell"][:]), np.degrees(t["latCell"][:]), a.lon0),
+                    xt, yt) if a.tgt_mesh else hs
         zi = ht(read(t, "zgrid", ht.keep))
         land = ht(read(t, "landmask", ht.keep))
     zt, ter_t = 0.5 * (zi[:, :-1] + zi[:, 1:]), zi[:, 0]
@@ -213,7 +223,7 @@ def main():
     # the settings and the number of finished times allow a stopped run to continue
     path, log = os.path.join(a.out, "states.npy"), os.path.join(a.out, "progress.json")
     setup = {"times": [f"{T:%Y-%m-%dT%H}" for T in times], "shape": list(shape),
-             "args": {k: v for k, v in vars(a).items() if k not in ("out", "skip_missing")}}
+             "args": {k: v for k, v in vars(a).items() if k not in ("out", "skip_missing", "workers")}}
     done = 0
     if os.path.exists(log) and os.path.exists(path):
         with open(log) as fh:
@@ -231,29 +241,40 @@ def main():
     record(done)
     with open(os.path.join(a.out, "times.txt"), "w") as fh:
         fh.writelines(f"{i} {T:%Y-%m-%d_%H} + {a.lead} h\n" for i, T in enumerate(times))
+    # The horizontal and vertical weights above are computed once and used for every file.
+    global one_file
+
+    def one_file(f):
+        """Read, convert to analysis variables, interpolate -> [channel, y, x]"""
+        with netCDF4.Dataset(f) as d:
+            if d.dimensions["nCells"].size != ncell_src:
+                raise ValueError(f"{f} is not on the source mesh")
+            g = lambda n: read(d, n, hs.keep)
+            T, q = analysis_tq(g, d.variables)
+            T, q = hs(T), hs(q)
+            u, v = hs(g("uReconstructZonal")), hs(g("uReconstructMeridional"))
+            ps = hs(g("surface_pressure"))
+        # hydrostatic surface pressure change for the terrain difference
+        tv = (T[:, 0] + LAPSE * (zs[:, 0] - 0.5 * (ter_s + ter_t))) * (1 + 0.608 * q[:, 0])
+        ps = ps * np.exp(-G * dz / (RD * tv))
+        col = [vinterp(T, k, w) + LAPSE * below] + [vinterp(c, k, w) for c in (q, u, v)]
+        rec = np.concatenate([c[:, ::-1] for c in col] + [ps[:, None]], 1)       # top first
+        if not np.isfinite(rec).all():
+            raise ValueError(f"non-finite values from {f}")
+        return to_grid(rec).astype("f4")
+
+    # fork: the workers share the weights instead of copying them
+    pool = multiprocessing.get_context("fork").Pool(a.workers) if a.workers > 1 else None
     for it, row in enumerate(files):
         if it < done:
             continue
-        for im, f in enumerate(row):
-            with netCDF4.Dataset(f) as d:
-                if d.dimensions["nCells"].size != ncell_src:
-                    raise SystemExit(f"{f} is not on the source mesh")
-                g = lambda n: read(d, n, hs.keep)
-                T, q = analysis_tq(g, d.variables)
-                T, q = hs(T), hs(q)
-                u, v = hs(g("uReconstructZonal")), hs(g("uReconstructMeridional"))
-                ps = hs(g("surface_pressure"))
-            # hydrostatic surface pressure change for the terrain difference
-            tv = (T[:, 0] + LAPSE * (zs[:, 0] - 0.5 * (ter_s + ter_t))) * (1 + 0.608 * q[:, 0])
-            ps = ps * np.exp(-G * dz / (RD * tv))
-            col = [vinterp(T, k, w) + LAPSE * below] + [vinterp(c, k, w) for c in (q, u, v)]
-            rec = np.concatenate([c[:, ::-1] for c in col] + [ps[:, None]], 1)   # top first
-            if not np.isfinite(rec).all():
-                raise SystemExit(f"non-finite values from {f}")
-            out[it, im] = to_grid(rec)
+        for im, r in enumerate(pool.imap(call_one_file, row) if pool else map(one_file, row)):
+            out[it, im] = r
         out.flush()
         record(it + 1)
         print(f"{times[it]:%Y-%m-%d %H} done ({it + 1}/{len(times)})", flush=True)
+    if pool:
+        pool.close()
     static = to_grid(np.stack([ter_t / 1000.0, 2 * land - 1], 1))
     np.save(os.path.join(a.out, "static.npy"), static.astype("f4"))
     with open(os.path.join(a.out, "grid.json"), "w") as fh:
