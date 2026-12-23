@@ -8,6 +8,12 @@ file, so the central block is `ID`.
 2. `train_ae_b.py stats | train | bz | check | export`: writes `latent_b.ts`
 3. `hybrid_b_latent.yaml`: example hybrid B for MPAS-JEDI 4.0.1
 
+Full documentation, job scripts and tests of these tools: https://github.com/mos3r3n/MPAS-LDA
+
+`check` compares the network with EOFs on independent times: by variable, by wavelength, for the
+strongest 1% of cells, and for one case (`case.png`; choose it with `--case TIME MEMBER1 MEMBER2`).
+`train --steps 0` keeps the plain EOF model.
+
 ## Build
 With the mos3r3n/mpas-bundle branch `feature/latent-decoder-4.0.1`, add `-DBUNDLE_TORCH=ON`: the
 bundle then provides libtorch. Otherwise, the block is compiled only when libtorch is given: add `-DTorch_ROOT=/path/to/libtorch` to the

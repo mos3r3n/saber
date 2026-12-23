@@ -252,7 +252,7 @@ def cmd_train(a):
     print(f"parameters: {sum(p.numel() for p in params) / 1e6:.2f} M")
     opt = torch.optim.AdamW([{"params": net, "weight_decay": a.wd},
                              {"params": lin, "weight_decay": 0.0, "lr": a.lr * 0.05}], lr=a.lr)
-    total = a.steps
+    total = max(1, a.steps)
     warm = max(1, total // 10)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda k: min(
         (k + 1) / warm, 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * k / total))))
@@ -268,13 +268,13 @@ def cmd_train(a):
         torch.save({"enc": enc.state_dict(), "dec": dec.state_dict()},
                    os.path.join(a.out, "best.pt"))
         with open(os.path.join(a.out, "config.json"), "w") as fh:
-            json.dump({"width": a.width, "latent": a.latent}, fh)
+            json.dump({"width": a.width, "latent": a.latent, "eof_only": a.steps == 0}, fh)
 
     start = best = validate()[1]
     save()
     print(f"step      0  val inc {best:.4f}  <- EOF baseline")
     bad = 0
-    for k in range(total):
+    for k in range(a.steps):
         items = []
         for _ in range(a.batch):
             m1, m2 = rng.choice(d.nm, 2, replace=False)
@@ -299,6 +299,9 @@ def cmd_train(a):
                 if bad >= a.patience:
                     print("early stop: validation no longer improving")
                     break
+    if a.steps == 0:
+        print("--steps 0: saved the plain EOF model, no network training")
+        return
     print(f"validation increment loss: EOF {start:.4f} -> best {best:.4f} "
           f"(1 = no skill, 0 = perfect)")
     if best > 0.97 * start:
@@ -346,36 +349,157 @@ def cmd_bz(a):
               "(e.g. a diffusion or NICAS central block) on the latent grid")
 
 
+class Bands:
+    """Power of horizontal fields in one-octave wavelength bands (2-4 dx, 4-8 dx, ...).
+
+    The domain mean is removed and a Hann window applied, because a regional field is not
+    periodic. Numbers near the domain size are therefore only indicative.
+    """
+    def __init__(self, ny, nx, dev):
+        wy = torch.hann_window(ny, periodic=False, device=dev)
+        wx = torch.hann_window(nx, periodic=False, device=dev)
+        self.w = wy[:, None] * wx
+        ky, kx = torch.fft.fftfreq(ny, device=dev), torch.fft.rfftfreq(nx, device=dev)
+        k = (ky[:, None] ** 2 + kx ** 2).sqrt()
+        self.n = max(1, int(math.log2(min(ny, nx))) - 1)
+        lam = 1 / k.clamp_min(1e-9)                                   # wavelength / dx
+        self.idx = (torch.log2(lam).floor().long() - 1).clamp(0, self.n - 1)
+        self.weight = torch.full_like(k, 2.0)                         # rfft keeps half
+        self.weight[:, 0] = 1.0
+        if nx % 2 == 0:
+            self.weight[:, -1] = 1.0
+        self.weight[0, 0] = 0.0
+        self.edges = [2 ** (b + 1) for b in range(self.n + 1)]
+
+    def __call__(self, x):
+        """[1, c, y, x] -> power [c, band]"""
+        x = x[0] - x[0].mean((1, 2), keepdim=True)
+        p = torch.fft.rfft2(x * self.w).abs() ** 2 * self.weight
+        out = torch.zeros(len(p), self.n, device=p.device, dtype=p.dtype)
+        return out.index_add_(1, self.idx.flatten(), p.flatten(1))
+
+
+def grid_info(a, d):
+    """Grid spacing [km] (None if unknown) and [(variable name, first channel, count)]."""
+    f = os.path.join(a.data, "grid.json")
+    if not os.path.exists(f):
+        return None, [("all", 0, d.nc)]
+    with open(f) as fh:
+        g = json.load(fh)
+    n = [g["levels"]] * (len(g["channels"]) - 1) + [1]
+    if sum(n) != d.nc:
+        raise SystemExit("grid.json does not match the number of channels in states.npy")
+    first = np.cumsum([0] + n[:-1])
+    return (g["dx"] / 1000 if "dx" in g else None,
+            [(v, int(i), c) for v, i, c in zip(g["channels"], first, n)])
+
+
+def hot_spot(q, size):
+    """Largest small-scale increment energy averaged over a size x size box, and its corner."""
+    e = ((q - F.avg_pool2d(q, size // 2 + 1, 1, size // 4, count_include_pad=False)) ** 2
+         ).mean(1, keepdim=True)
+    r = size // 4                                    # one-sided averages at the domain edge
+    inner = torch.zeros_like(e)                      # would let large-scale gradients in
+    inner[..., r:-r, r:-r] = 1.0
+    e = e * inner
+    m = F.avg_pool2d(e, size, 1)[0, 0]
+    k = int(m.argmax())
+    return float(m.max()), k // m.shape[1], k % m.shape[1]
+
+
 def cmd_check(a):
     d = Data(a)
     enc, dec = models(a, d)
     V = fit_eof(a, d)[0].to(a.device)
     bz = torch.from_numpy(np.load(os.path.join(a.out, "bz_std.npy")))[None].to(a.device)
-    ae = eof = tot = real = 0.0
-    fake, n = 0.0, 0
+    dx_km, variables = grid_info(a, d)
+    bands = Bands(d.ny, d.nx, a.device)
+    box = min(8 * DOWN, d.ny, d.nx) // 4 * 4
+    pairs = full_pairs(d, "test", 8)
+    if a.case:
+        t, m1, m2 = a.case
+        if t not in d.split["test"]:
+            print(f"WARNING: time {t} is outside the test block {d.split['test']}: "
+                  "the network may have been trained on it")
+        if not (0 <= t < d.nt and 0 <= m1 < d.nm and 0 <= m2 < d.nm and m1 != m2):
+            raise SystemExit("--case TIME MEMBER1 MEMBER2: index out of range or equal members")
+
+    def reconstruct(xb, dx, s):
+        """Increment after the autoencoder and after EOFs, plus the linearization."""
+        zb = enc(xb, s)
+        f = lambda z: dec(z, s)
+        P = patches(dx / d.err) @ V @ V.T
+        P = P.reshape(1, d.ny // DOWN, d.nx // DOWN, -1).permute(0, 3, 1, 2)
+        return (jvp(f, (zb,), (enc(xb + dx, s) - zb,))[1], F.pixel_shuffle(P, DOWN) * d.err,
+                f, zb)
+
+    ae = eof = tot = fake = 0.0
+    pw = {k: 0.0 for k in ("truth", "ae", "eof", "ae_err", "eof_err")}
+    strong = np.zeros(3)
+    case = (-1.0, None, None)
     with torch.no_grad():
-        for p in full_pairs(d, "test", 8):
+        for p in pairs:
             xb, dx, s = d.batch([p])
-            zb = enc(xb, s)
-            f = lambda z: dec(z, s)
-            inc = jvp(f, (zb,), (enc(xb + dx, s) - zb,))[1]
-            P = patches(dx / d.err)
+            inc, ine, f, zb = reconstruct(xb, dx, s)
             ae += ((inc - dx) ** 2).mean((0, 2, 3))
+            eof += ((ine - dx) ** 2).mean((0, 2, 3))
             tot += (dx ** 2).mean((0, 2, 3))
-            eof += float(((P - P @ V @ V.T) ** 2).mean())
-            real += float(((dx / d.err) ** 2).mean())
             fake += (jvp(f, (zb,), (bz * torch.randn_like(zb),))[1] ** 2).mean((0, 2, 3))
-            n += 1
-    e = d.err[0, :, 0, 0]
-    ae_all = float((ae / e ** 2).mean())
-    print(f"TEST increment error ratio (rms, 0 = perfect, 1 = no skill)")
-    print(f"  autoencoder {math.sqrt(ae_all / real):.3f}    EOF, same latent size "
-          f"{math.sqrt(eof / real):.3f}")
-    r, sp = (ae / tot).sqrt().cpu().numpy(), (fake / (tot / 2)).sqrt().cpu().numpy()
-    print(f"  worst channels: {[(int(c), round(float(r[c]), 2)) for c in np.argsort(-r)[:5]]}")
-    print(f"Spread ratio, B sample / ensemble (want about 1): median {np.median(sp):.2f}, "
-          f"range {sp.min():.2f}-{sp.max():.2f}")
-    np.savez(os.path.join(a.out, "check.npz"), increment_error=r, spread_ratio=sp)
+            q, qa, qe = dx / d.err, inc / d.err, ine / d.err
+            for k, v in zip(pw, (q, qa, qe, qa - q, qe - q)):
+                pw[k] = pw[k] + bands(v).double().cpu().numpy()
+            # the 1% of latent cells with the largest increments: convection, fronts
+            c = torch.stack([F.avg_pool2d((v ** 2).mean(1, keepdim=True), DOWN).flatten()
+                             for v in (q, qa - q, qe - q)])
+            top = c[0].topk(max(1, c.shape[1] // 100)).indices
+            strong += c[:, top].sum(1).double().cpu().numpy()
+            if not a.case:
+                e, j, i = hot_spot(q, box)
+                if e > case[0]:
+                    case = (e, p, (j, i))
+
+        e2 = d.err[0, :, 0, 0] ** 2
+        rms = lambda num, den, sl=slice(None): math.sqrt(
+            float((num / e2)[sl].sum() / (den / e2)[sl].sum()))
+        ra, re = rms(ae, tot), rms(eof, tot)
+        print("TEST increment error ratio (rms, 0 = perfect, 1 = no skill)")
+        print(f"  {'':38s} autoencoder   EOF, same latent size")
+        print(f"  {'all channels':38s} {ra:8.3f}     {re:8.3f}")
+        if len(variables) > 1:
+            for v, i0, n in variables:
+                sl = slice(i0, i0 + n)
+                print(f"  {v:38s} {rms(ae, tot, sl):8.3f}     {rms(eof, tot, sl):8.3f}")
+        ta, te = math.sqrt(strong[1] / strong[0]), math.sqrt(strong[2] / strong[0])
+        print(f"  {'strongest 1% of cells':38s} {ta:8.3f}     {te:8.3f}")
+        r, sp = (ae / tot).sqrt().cpu().numpy(), (fake / (tot / 2)).sqrt().cpu().numpy()
+        print(f"  worst channels: {[(int(c), round(float(r[c]), 2)) for c in np.argsort(-r)[:5]]}")
+
+        unit, h = ("km", dx_km) if dx_km else ("dx", 1)
+        sq = {k: v.sum(0) for k, v in pw.items()}
+        print("By wavelength: error ratio as above; amplitude kept: 1 = right, <1 = too smooth")
+        print(f"  {'wavelength [' + unit + ']':>18s}  share of   error ratio     amplitude kept")
+        print(f"  {'':>18s}  variance    AE     EOF       AE     EOF")
+        share = sq["truth"] / sq["truth"].sum()
+        for b in range(bands.n):
+            g = lambda k: math.sqrt(sq[k][b] / max(sq["truth"][b], 1e-30))
+            hi = f"{bands.edges[b + 1] * h:g}" if b < bands.n - 1 else "domain"
+            print(f"  {f'{bands.edges[b] * h:g} - ' + hi:>18s}  {share[b]:7.1%}  "
+                  f"{g('ae_err'):6.2f}  {g('eof_err'):6.2f}   {g('ae'):6.2f}  {g('eof'):6.2f}")
+        print(f"Spread ratio, B sample / ensemble (want about 1): median {np.median(sp):.2f}, "
+              f"range {sp.min():.2f}-{sp.max():.2f}")
+        if ra > 0.97 * re and not getattr(a, "eof_only", False):
+            print("NOTE: the network does not clearly beat EOFs on independent times; prefer the "
+                  "EOF model (rerun train with --steps 0, then bz, check, export)")
+        np.savez(os.path.join(a.out, "check.npz"), increment_error=r,
+                 increment_error_eof=(eof / tot).sqrt().cpu().numpy(), spread_ratio=sp,
+                 band_edges=np.array(bands.edges) * h, **{f"power_{k}": v for k, v in pw.items()})
+
+        # One case in detail
+        p = (*a.case, None) if a.case else case[1]
+        xb, dx, s = d.batch([p])
+        inc, ine = reconstruct(xb, dx, s)[:2]
+        j, i = hot_spot(dx / d.err, box)[1:]
+        show_case(a, d, p, (j, i, box), dx, inc, ine, variables, dx_km)
 
     # Adjoint test in float64: <G dz, w> = <dz, G^T w>
     dec64, xb64, s64 = dec.double(), xb.double(), s.double()
@@ -385,6 +509,55 @@ def cmd_check(a):
     lhs = (jvp(f, (zb,), (dz,))[1] * w).sum()
     rhs = (dz * vjp(f, zb)[1](w)[0]).sum()
     print(f"Adjoint relative error {abs(((lhs - rhs) / lhs).item()):.1e} (want < 1e-10)")
+
+
+def show_case(a, d, p, where, dx, inc, ine, variables, dx_km):
+    """Numbers and maps for one member difference, with the box of strongest small scales."""
+    j, i, n = where
+    std = d.std[:, 0, 0].numpy()[:, None, None]
+    full = [v[0].cpu().numpy() * std for v in (dx, inc, ine)]            # physical units
+    up = a.case_level                                # counted from the ground; data are top first
+    if up < 0 or all(up >= c for _, _, c in variables if c > 1):
+        raise SystemExit("--case-level is outside the model levels")
+    use = [v for v in variables if v[2] == 1 or up < v[2]]
+    chans = [i0 if c == 1 else i0 + c - 1 - up for _, i0, c in use]
+    names = [v if c == 1 else f"{v}, level {up}" for v, _, c in use]
+    print(f"CASE time {p[0]}, member {p[2]} minus {p[1]}, box y {j}:{j + n} x {i}:{i + n} "
+          f"({'given by --case' if a.case else 'strongest small-scale differences in the test block'})")
+    print(f"  {'in the box':38s} largest value                error ratio")
+    print(f"  {'':38s}  truth      AE       EOF        AE    EOF")
+    for c, v in zip(chans, names):
+        t, x, e = (u[c, j:j + n, i:i + n] for u in full)
+        k = np.unravel_index(np.abs(t).argmax(), t.shape)                # same point for all
+        q = lambda y: math.sqrt(((y - t) ** 2).mean() / max((t ** 2).mean(), 1e-30))
+        print(f"  {v:38s} {t[k]:8.3g} {x[k]:8.3g} {e[k]:8.3g}     {q(x):5.2f}  {q(e):5.2f}")
+    np.savez(os.path.join(a.out, "case.npz"), pair=p[:3], box=where, channels=chans,
+             truth=full[0][chans], autoencoder=full[1][chans], eof=full[2][chans])
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("  matplotlib not found: no map drawn, fields are in case.npz")
+        return
+    h = dx_km or 1
+    ext = [0, d.nx * h, 0, d.ny * h]
+    fig, ax = plt.subplots(len(chans), 4, figsize=(13, 3 * len(chans) + 0.6), squeeze=False,
+                           sharex=True, sharey=True, constrained_layout=True)
+    for nrow, (row, c, v) in enumerate(zip(ax, chans, names)):
+        t, x, e = (u[c] for u in full)
+        lim = float(np.percentile(np.abs(t), 99.5)) or 1.0
+        for q, y, title in zip(row, (t, x, e, x - t), ("Member difference", "Autoencoder", "EOF",
+                                                       "Autoencoder error")):
+            im = q.imshow(y, origin="lower", extent=ext, cmap="RdBu_r", vmin=-lim, vmax=lim)
+            q.add_patch(plt.Rectangle((i * h, j * h), n * h, n * h, fill=False, lw=1.2))
+            if nrow == 0:
+                q.set_title(title)
+        row[0].set_ylabel(v)
+        fig.colorbar(im, ax=list(row), shrink=0.85)
+    fig.supxlabel("km" if dx_km else "grid cells")
+    fig.savefig(os.path.join(a.out, "case.png"), dpi=130)
+    print(f"  wrote {os.path.join(a.out, 'case.png')}")
 
 
 class Bundle(nn.Module):
@@ -474,7 +647,7 @@ def main():
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--crop", type=int, default=128)
     p.add_argument("--batch", type=int, default=8)
-    p.add_argument("--steps", type=int, default=30000)
+    p.add_argument("--steps", type=int, default=30000, help="0 = EOF model, no training")
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--wd", type=float, default=0.05)
     p.add_argument("--state-weight", type=float, default=0.001)
@@ -484,11 +657,16 @@ def main():
                    help="Bz: 0 = one variance per channel, 1 = fully local")
     p.add_argument("--eof-samples", type=int, default=8000)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--case", type=int, nargs=3, metavar=("TIME", "MEMBER1", "MEMBER2"),
+                   help="check: indices of the case to map, e.g. a known convective event "
+                        "(default: strongest small-scale differences in the test block)")
+    p.add_argument("--case-level", type=int, default=0, help="check: level to map, counted from the ground (0 = lowest)")
     a = p.parse_args()
     cfg = os.path.join(a.out, "config.json")
     if a.cmd in ("bz", "check", "export") and os.path.exists(cfg):
         c = json.load(open(cfg))
         a.width, a.latent = c["width"], c["latent"]
+        a.eof_only = c.get("eof_only", False)
     globals()["cmd_" + a.cmd](a)
 
 
