@@ -9,7 +9,8 @@ heights. Data go straight from the source mesh to the network grid, so they are
 interpolated once, not twice. Without --tgt-mesh, the source mesh supplies its own terrain and
 levels: use this when the analysis mesh does not exist yet.
 
-Writes states.npy, static.npy and grid.json for train_ae_b.py.
+Writes states.npy, static.npy, grid.json and times.txt (one line per time index) for
+train_ae_b.py. A stopped run continues when the same command is given again.
 Channels: T, q (specific humidity), u, v on all levels (TOP LEVEL FIRST, the order
 MPAS-JEDI uses in its Atlas fields), then surface pressure.
 
@@ -118,6 +119,8 @@ def main():
         p.add_argument("--" + n, required=True)
     p.add_argument("--tgt-mesh", help="default: terrain and levels of the source mesh")
     p.add_argument("--members", type=int, required=True)
+    p.add_argument("--skip-missing", action="store_true",
+                   help="leave out cycles with missing or truncated files instead of stopping")
     p.add_argument("--first-member", type=int, default=1)
     p.add_argument("--every", type=int, default=6, help="hours between cycles")
     p.add_argument("--lead", type=int, default=6, help="forecast length in hours")
@@ -185,16 +188,52 @@ def main():
              range(0, int((t1 - t0).total_seconds() // 3600) + 1, a.every)]
     files = [[a.pattern.format(time=T, valid=T + timedelta(hours=a.lead), member=m + a.first_member)
               for m in range(a.members)] for T in times]
-    missing = [f for row in files for f in row if not os.path.exists(f)]
-    if missing:
-        raise SystemExit(f"{len(missing)} files missing, first: {missing[0]}")
+    size = np.array([[os.path.getsize(f) if os.path.exists(f) else 0 for f in row] for row in files])
+    if not size.any():
+        raise SystemExit(f"No files found. First name tried: {files[0][0]}")
+    bad = size < 0.9 * np.median(size[size > 0])             # missing or truncated
+    if bad.any():
+        print(f"{int((size == 0).sum())} files missing, {int((bad & (size > 0)).sum())} too small:")
+        for T, row, b in zip(times, files, bad):
+            if b.any():
+                print(f"  {T:%Y-%m-%d %H}: {int(b.sum())} of {a.members}, "
+                      f"first {row[int(b.argmax())]}")
+        if not a.skip_missing:
+            raise SystemExit("Stopped. Use --skip-missing to leave out these cycles")
+        ok = ~bad.any(1)
+        times, files = [[v for v, g in zip(w, ok) if g] for w in (times, files)]
+        if not times:
+            raise SystemExit("No complete cycle is left")
+    print(f"{len(times)} complete cycles, {len(times) * a.members} files")
 
     nc_ = 4 * nz + 1
     shape = (len(times), a.members, nc_, a.ny, a.nx)
     print(f"states.npy {shape} = {np.prod(shape, dtype='f8') * 4 / 1e9:.1f} GB")
     os.makedirs(a.out, exist_ok=True)
-    out = open_memmap(os.path.join(a.out, "states.npy"), "w+", "f4", shape)
+    # the settings and the number of finished times allow a stopped run to continue
+    path, log = os.path.join(a.out, "states.npy"), os.path.join(a.out, "progress.json")
+    setup = {"times": [f"{T:%Y-%m-%dT%H}" for T in times], "shape": list(shape),
+             "args": {k: v for k, v in vars(a).items() if k not in ("out", "skip_missing")}}
+    done = 0
+    if os.path.exists(log) and os.path.exists(path):
+        with open(log) as fh:
+            old = json.load(fh)
+        if {k: old[k] for k in setup} == setup:
+            done = old["done"]
+            print(f"continuing after {done} finished times")
+    out = open_memmap(path, "r+") if done else open_memmap(path, "w+", "f4", shape)
+
+    def record(n):
+        with open(log + ".tmp", "w") as fh:
+            json.dump({**setup, "done": n}, fh)
+        os.replace(log + ".tmp", log)
+
+    record(done)
+    with open(os.path.join(a.out, "times.txt"), "w") as fh:
+        fh.writelines(f"{i} {T:%Y-%m-%d_%H} + {a.lead} h\n" for i, T in enumerate(times))
     for it, row in enumerate(files):
+        if it < done:
+            continue
         for im, f in enumerate(row):
             with netCDF4.Dataset(f) as d:
                 if d.dimensions["nCells"].size != ncell_src:
@@ -212,8 +251,9 @@ def main():
             if not np.isfinite(rec).all():
                 raise SystemExit(f"non-finite values from {f}")
             out[it, im] = to_grid(rec)
+        out.flush()
+        record(it + 1)
         print(f"{times[it]:%Y-%m-%d %H} done ({it + 1}/{len(times)})", flush=True)
-    out.flush()
     static = to_grid(np.stack([ter_t / 1000.0, 2 * land - 1], 1))
     np.save(os.path.join(a.out, "static.npy"), static.astype("f4"))
     with open(os.path.join(a.out, "grid.json"), "w") as fh:
