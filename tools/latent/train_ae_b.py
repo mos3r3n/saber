@@ -476,7 +476,12 @@ def cmd_check(a):
     enc, dec = models(a, d)
     V = fit_eof(a, d)[0].to(a.device)
     bz = torch.from_numpy(np.load(os.path.join(a.out, "bz_std.npy")))[None].to(a.device)
-    corr = load_correlation(a, d)[0].to(a.device)
+    corr, scale = load_correlation(a, d)[0].to(a.device), 1.0
+    if os.path.exists(os.path.join(a.out, "flow.npz")):
+        s_, _ = load_flow(a)
+        clim, hours = variance_climate(a, d)
+        bz = s_["bz"].to(a.device)
+        scale = grid_std(target_variance(clim, hours, None, None, s_), s_["unit"], d).to(a.device)
     dx_km, variables = grid_info(a, d)
     bands = Bands(d.ny, d.nx, a.device)
     box = min(8 * DOWN, d.ny, d.nx) // 4 * 4
@@ -509,7 +514,7 @@ def cmd_check(a):
             ae += ((inc - dx) ** 2).mean((0, 2, 3))
             eof += ((ine - dx) ** 2).mean((0, 2, 3))
             tot += (dx ** 2).mean((0, 2, 3))
-            fake += (jvp(f, (zb,), (bz * corr(torch.randn_like(zb)),))[1] ** 2).mean((0, 2, 3))
+            fake += ((scale * jvp(f, (zb,), (bz * corr(torch.randn_like(zb)),))[1]) ** 2).mean((0, 2, 3))
             q, qa, qe = dx / d.err, inc / d.err, ine / d.err
             for k, v in zip(pw, (q, qa, qe, qa - q, qe - q)):
                 pw[k] = pw[k] + bands(v).double().cpu().numpy()
@@ -889,116 +894,185 @@ def cmd_corr(a):
     show_samples(a, d, show, variables, h, unit)
 
 
-# ---------------------------------------------------------------- variance of the day
+# ---------------------------------------------------------------- size of the error
+# B = S C S. C comes from the latent space and has the same variance everywhere. S is the standard
+# deviation on the network grid, for every variable and level, and can change with the weather.
+SMOOTH = (1, 2, 4, 8)                                  # radii tried for the variance [grid cells]
+
+
 def smooth(x, sigma):
-    """Gaussian average over latent cells, [n, c, y, x], normalized at the edges."""
-    if sigma <= 0:
-        return x
-    r = max(1, int(3 * sigma))
+    """Gaussian average of [c, y, x], normalized at the edges."""
+    r = 3 * sigma
     g = torch.exp(-0.5 * (torch.arange(-r, r + 1, dtype=x.dtype, device=x.device) / sigma) ** 2)
-    k = (g[:, None] * g)[None, None]
-    one = F.conv2d(torch.ones_like(x[:1, :1]), k, padding=r)
-    n, c = x.shape[:2]
-    return F.conv2d(x.reshape(n * c, 1, *x.shape[2:]), k, padding=r).reshape(x.shape) / one
+    for k, p in ((g[None, None, :, None], (r, 0)), (g[None, None, None], (0, r))):
+        x = (F.conv2d(x[:, None], k, padding=p)
+             / F.conv2d(torch.ones_like(x[:1, None]), k, padding=p))[:, 0]
+    return x
 
 
-def variance_of_day(s, p):
-    """s: ensemble variance of the latent errors relative to Bz, [time, c, y, x] -> estimate.
+def hours_of_day(folder, nt):
+    """Start hour of every time from times.txt (written by regrid_mpas.py), or zeros."""
+    f = os.path.join(folder, "times.txt")
+    if not os.path.exists(f):
+        return [0] * nt
+    with open(f) as fh:
+        h = [int(q.split()[1].split("_")[1]) for q in fh if q.strip()]
+    return h if len(h) == nt else [0] * nt
 
-    p = (own, common, sigma_own, sigma_common): weights of the smoothed variance of each channel
-    and of its mean over all channels (activity). The rest of the weight stays with Bz.
+
+def members(d, t):
+    return torch.stack([d.state(t, m) for m in range(d.nm)]).to(d.dev)
+
+
+def variance_climate(a, d):
+    """Mean ensemble variance of the training times: [1 + hours, c, y, x], first over all hours."""
+    f = os.path.join(a.out, "clim_var.npz")
+    if not (os.path.exists(f) and os.path.getmtime(f) > os.path.getmtime(os.path.join(a.out, "stats.npz"))):
+        print("mean variance of the training times ...", flush=True)
+        hod = hours_of_day(a.data, d.nt)
+        hours = sorted({hod[t] for t in d.split["train"]})
+        acc, n = torch.zeros(len(hours), d.nc, d.ny, d.nx, dtype=torch.float64), np.zeros(len(hours))
+        for t in d.split["train"]:
+            i = hours.index(hod[t])
+            acc[i] += members(d, t).var(0, unbiased=True).cpu()
+            n[i] += 1
+        mean = acc.sum(0) / n.sum()
+        acc = torch.cat([mean[None], acc / torch.from_numpy(n)[:, None, None, None]])
+        acc = torch.stack([smooth(q.float(), 2) for q in acc])                    # sampling noise
+        np.savez(f, var=acc.numpy(), hours=np.array(hours))
+    with np.load(f) as q:
+        return torch.from_numpy(q["var"]), [int(h) for h in q["hours"]]
+
+
+def target_variance(clim, hours, hour, day, s):
+    """Error variance [c, y, x] in normalized units. s: settings of flow.npz, one per channel.
+
+    (1 - w) * [(1 - h) * mean of all hours + h * mean of this hour] + w * smoothed variance of the day
     """
-    own, common, so, sc = p
-    v = (1 - own - common) + own * smooth(s, so) + common * smooth(s.mean(1, keepdim=True), sc)
-    return v.clamp_min(0.02)
+    v = clim[0]
+    if hour in hours:
+        h = s["hour"][:, None, None]
+        v = (1 - h) * v + h * clim[1 + hours.index(hour)]
+    if day is not None:
+        w, x = s["day"][:, None, None], torch.zeros_like(v)
+        for q in SMOOTH:
+            pick = s["radius"] == q
+            if pick.any():
+                x[pick] = smooth(day[pick], q)
+        v = (1 - w) * v + w * x
+    return v.clamp_min(1e-4 * clim[0].mean((1, 2), keepdim=True))
 
 
-def latent_perturbations(a, d, enc, bz, t):
-    with torch.no_grad():
-        z = [(lambda xb, dx, s: (enc(xb + dx, s) - enc(xb, s))[0] / bz)(*d.batch([(t, m, False, None)]))
-             for m in range(d.nm)]
-    return torch.stack(z)                                                # [member, c, y, x]
+def load_flow(a):
+    with np.load(os.path.join(a.out, "flow.npz")) as q:
+        if "radius" not in q:
+            raise SystemExit("flow.npz is of an older version: run `flow` again")
+        s = {n: torch.from_numpy(q[n]).float() for n in ("hour", "day", "radius", "unit", "bz")}
+        return s, bool(q["use"])
+
+
+def grid_std(v, unit, d):
+    """S divided by the spread that the latent part has by itself, [1, c, y, x]."""
+    return v.sqrt()[None] / unit.repeat(1, d.ny // DOWN, d.nx // DOWN)[None]
 
 
 def cmd_flow(a):
-    """Does the ensemble of the day predict the size of the error better than the fixed Bz?
+    """Size of the error for every variable and level, with and without the ensemble of the day.
 
     One half of the members gives the variance, the other half of the same time tests it. The
     settings are chosen on validation times and reported on test times. Writes flow.npz.
     """
     d = Data(a)
     enc, dec = models(a, d)
-    bz = torch.from_numpy(np.load(os.path.join(a.out, "bz_std.npy"))).to(a.device)
+    ly, lx = d.ny // DOWN, d.nx // DOWN
     corr = load_correlation(a, d)[0].to(a.device)
+    clim, hours = variance_climate(a, d)
+    clim = clim.to(a.device)
+    hod = hours_of_day(a.data, d.nt)
     var = lambda z: z.var(0, unbiased=True)
 
-    def halves(name):
-        """variance from one half and from the other half of the members, both ways"""
-        s, h, act = [], [], []
-        for t in d.split[name]:
-            z = latent_perturbations(a, d, enc, bz, t)
-            i, j = z[0::2], z[1::2]
-            s += [var(i), var(j)]
-            h += [var(j), var(i)]
-            act.append(float(var(z).mean((0,)).std()))
-        return torch.stack(s), torch.stack(h), act
+    # spread of the latent part by itself. It repeats from cell to cell: [c, DOWN, DOWN]
+    bz = torch.from_numpy(np.load(os.path.join(a.out, "bz_std.npy"))).to(a.device)
+    bz = (bz ** 2).mean((1, 2), keepdim=True).sqrt()
+    torch.manual_seed(a.seed)
+    sampler = lambda f, zb: jvp(f, (zb,), (corr(torch.randn_like(zb)) * bz,))[1]
+    with torch.no_grad():
+        acc = 0.0
+        for q in range(48):
+            xb, _, st = d.batch([(d.split["train"][q % len(d.split["train"])], q % d.nm, False, None)])
+            acc = acc + sampler(lambda z: dec(z, st), enc(xb, st))[0] ** 2 / 48
+        e = 1 if min(ly, lx) > 4 else 0
+        acc = acc.reshape(d.nc, ly, DOWN, lx, DOWN)[:, e:ly - e, :, e:lx - e]
+        unit = acc.mean((1, 3)).sqrt()
 
-    # Gaussian log likelihood of the withheld members per number, up to a constant
-    score = lambda v, h: float(-0.5 * (v.log() + h / v).mean())
-    s, h, _ = halves("val")
-    ref = score(torch.ones_like(s), h)
-    best = (ref, (0.0, 0.0, 0.0, 0.0))
-    for so in (0.0, 1.0, 2.0, 4.0):
-        for sc in (0.0, 1.0, 2.0):
-            u, w = smooth(s, so), smooth(s.mean(1, keepdim=True), sc)
-            for own in (0.0, 0.1, 0.2, 0.3, 0.5, 0.7):
-                for common in (0.0, 0.1, 0.2, 0.3, 0.5, 0.7, 0.9):
-                    if own + common <= 0.95:
-                        q = score(((1 - own - common) + own * u + common * w).clamp_min(0.02), h)
-                        if q > best[0]:
-                            best = (q, (own, common, so, sc))
-    p = best[1]
-    print(f"chosen on validation times: own variance {p[0]:g} (smoothed {p[2] * DOWN:g} cells), "
-          f"activity {p[1]:g} (smoothed {p[3] * DOWN:g} cells), fixed Bz {1 - p[0] - p[1]:.2g}")
-    s, h, act = halves("test")
-    v = variance_of_day(s, p)
-    one = torch.ones_like(s)
-    sc = {"fixed Bz": score(one, h), "ensemble variance as it is": score(s.clamp_min(0.02), h),
-          "variance of the day": score(v, h)}
-    print("TEST, log likelihood per number of the withheld members, gain over the fixed Bz "
+    # settings per channel, by the Gaussian log likelihood of the withheld members
+    weights, parts = (0.0, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9), (0.0, 0.5, 1.0)
+    score = lambda v, h: -0.5 * (v.log() + h / v).flatten(1).mean(1).double().cpu()
+    table = torch.zeros(len(parts), len(SMOOTH), len(weights), d.nc, dtype=torch.float64)
+    floor = 1e-4 * clim[0].mean((1, 2), keepdim=True)
+    print("choosing the settings on validation times ...", flush=True)
+    for t in d.split["val"]:
+        x = members(d, t)
+        for i, j in ((x[0::2], x[1::2]), (x[1::2], x[0::2])):
+            h, s = var(j)[:, ::2, ::2], var(i)
+            sm = [smooth(s, q)[:, ::2, ::2] for q in SMOOTH]
+            for a1, part in enumerate(parts):
+                c = clim[0] if hod[t] not in hours else \
+                    (1 - part) * clim[0] + part * clim[1 + hours.index(hod[t])]
+                c = c[:, ::2, ::2]
+                for a2, q in enumerate(sm):
+                    for a3, w in enumerate(weights):
+                        table[a1, a2, a3] += score(((1 - w) * c + w * q).clamp_min(1e-12).maximum(floor), h)
+    best = table.flatten(0, 2).argmax(0)
+    s = {"hour": torch.tensor(parts)[best // (len(SMOOTH) * len(weights))],
+         "radius": torch.tensor(SMOOTH).float()[best // len(weights) % len(SMOOTH)],
+         "day": torch.tensor(weights)[best % len(weights)]}
+    s = {k: v.to(a.device) for k, v in s.items()}
+    dx_km, variables = grid_info(a, d)
+    print("chosen, mean over the levels of each variable")
+    print(f"  {'':42s}{'weight of the day':>18s}{'smoothed over':>15s}{'hour of day':>13s}")
+    for v, i, n in variables:
+        m = lambda k: float(s[k][i:i + n].mean())
+        print(f"  {v:42s}{m('day'):18.2f}{m('radius') * (dx_km or 1):12.0f} {'km' if dx_km else 'dx'}"
+              f"{m('hour'):13.2f}")
+
+    kinds = ("same everywhere", "climate", "climate of the hour", "ensemble as it is",
+             "variance of the day")
+    gain = {k: 0.0 for k in kinds}
+    act = []
+    for t in d.split["test"]:
+        x = members(d, t)
+        act.append(float((var(x) / clim[0].mean((1, 2), keepdim=True)).mean(0).std()))
+        for i, j in ((x[0::2], x[1::2]), (x[1::2], x[0::2])):
+            h, q = var(j), var(i)
+            this = clim[1 + hours.index(hod[t])] if hod[t] in hours else clim[0]
+            for k, v in zip(kinds, (clim[0].mean((1, 2), keepdim=True).expand_as(q), clim[0], this,
+                                    q.maximum(floor), target_variance(clim, hours, hod[t], q, s))):
+                gain[k] = gain[k] + score(v.maximum(floor), h) / (2 * len(d.split["test"]))
+    print("TEST, log likelihood per number of the withheld members, gain over 'same everywhere' "
           "(higher is better)")
-    for k, q in sc.items():
-        print(f"  {k:28s}{q - sc['fixed Bz']:+8.4f}")
-    # reliability: sort by predicted variance, compare with the variance that occurred
-    n = min(v.numel(), 2_000_000)
-    pick = torch.randperm(v.numel())[:n]
-    x, y = v.flatten()[pick], h.flatten()[pick]
-    order = x.argsort()
-    print("  predicted / found variance in five equal groups (want equal; the spread is what is gained)")
-    print("   " + "  ".join(f"{float(x[g].mean()):.2f}/{float(y[g].mean()):.2f}" for g in order.chunk(5)))
-    gain = sc["variance of the day"] - sc["fixed Bz"]
-    use = gain > 0.002
-    print("RESULT: " + ("the variance of the day is better, use it" if use else
-                        "no real gain, keep the fixed Bz"))
-    np.savez(os.path.join(a.out, "flow.npz"), setting=np.array(p), gain=gain, use=use)
+    for k in kinds:
+        print(f"  {k:24s}{float((gain[k] - gain[kinds[0]]).mean()):+8.3f}")
+    use = float((gain[kinds[4]] - torch.maximum(gain[kinds[1]], gain[kinds[2]])).mean()) > 0.002
+    print("RESULT: " + ("the variance of the day is better than the climate, use `cycle`" if use else
+                        "no real gain from the ensemble of the day, use latent_b.ts for every analysis"))
+    np.savez(os.path.join(a.out, "flow.npz"), use=use, unit=unit.cpu().numpy(), bz=bz.cpu().numpy(),
+             **{k: v.cpu().numpy() for k, v in s.items()},
+             **{"gain_" + k.replace(" ", "_"): v.numpy() for k, v in gain.items()})
 
-    # map: spread of the withheld members against the spread of B, for the most uneven test time
+    # map: spread of the withheld members against samples of B, for the most uneven test time
     t = d.split["test"][int(np.argmax(act))]
-    z = latent_perturbations(a, d, enc, bz, t)
-    vt = variance_of_day(var(z[0::2])[None], p)[0]
-    held = torch.stack([d.state(t, m) for m in range(1, d.nm, 2)]).to(a.device)
-    maps = {"ensemble": held.var(0, unbiased=True).sqrt().cpu()}
+    x = members(d, t)
+    maps = {"ensemble": var(x[1::2]).sqrt().cpu()}
     with torch.no_grad():
         xb, _, st = d.batch([(t, 0, False, None)])
-        zb = enc(xb, st)
-        f = lambda q: dec(q, st)
-        acc = {"fixed": 0.0, "day": 0.0}
+        zb, acc = enc(xb, st), 0.0
         for _ in range(48):
-            w = corr(torch.randn_like(zb)) * bz
-            acc["fixed"] = acc["fixed"] + jvp(f, (zb,), (w,))[1][0] ** 2 / 48
-            acc["day"] = acc["day"] + jvp(f, (zb,), (w * vt.sqrt(),))[1][0] ** 2 / 48
-    maps.update({k: q.sqrt().cpu() for k, q in acc.items()})
-    show_spread(a, d, maps, t, *grid_info(a, d))
+            acc = acc + sampler(lambda z: dec(z, st), zb) ** 2 / 48
+    for k, v in (("fixed", target_variance(clim, hours, None, None, s)),
+                 ("day", target_variance(clim, hours, hod[t], var(x[0::2]), s))):
+        maps[k] = (acc.sqrt() * grid_std(v, unit, d))[0].cpu()
+    show_spread(a, d, maps, t, dx_km, variables)
 
 
 def show_spread(a, d, maps, t, dx_km, variables):
@@ -1006,7 +1080,7 @@ def show_spread(a, d, maps, t, dx_km, variables):
     block = lambda q: F.avg_pool2d(q[None] ** 2, DOWN)[0].sqrt()
     b = {k: block(q) for k, q in maps.items()}
     print(f"time {t}: pattern correlation of the spread with that of the withheld members")
-    print(f"  {'':44s}{'fixed Bz':>10s}{'of the day':>12s}")
+    print(f"  {'':44s}{'climate':>10s}{'of the day':>12s}")
     for v, i, n in variables:
         for up in ([0] if n == 1 else [0, n // 3, 2 * n // 3]):
             c = i + n - 1 - up
@@ -1020,7 +1094,7 @@ def show_spread(a, d, maps, t, dx_km, variables):
     except ImportError:
         return
     h = dx_km or 1
-    title = {"ensemble": "Spread of withheld members", "fixed": "Spread of B, fixed",
+    title = {"ensemble": "Spread of withheld members", "fixed": "Spread of B, climate",
              "day": "Spread of B, variance of the day"}
     fig, ax = plt.subplots(len(variables), 3, squeeze=False, sharex=True, sharey=True,
                            figsize=(11, 3 * len(variables) + 0.6), constrained_layout=True)
@@ -1041,36 +1115,37 @@ def show_spread(a, d, maps, t, dx_km, variables):
 
 
 def cmd_cycle(a):
-    """Model file for one analysis: latent_b.ts with the variance of the day.
+    """Model file for one analysis: latent_b.ts with the error size of the day.
 
     --data holds the background ensemble of this analysis, regridded for one time. Everything
     else comes from --out, where latent_b.ts and flow.npz must exist.
     """
     age = lambda n: os.path.getmtime(os.path.join(a.out, n))
-    if min(age("flow.npz"), age("latent_b.ts")) < age("corr.npz"):
-        raise SystemExit("flow.npz or latent_b.ts is older than corr.npz: run `flow` and `export` again")
-    with np.load(os.path.join(a.out, "flow.npz")) as q:
-        p, use = tuple(q["setting"]), bool(q["use"])
+    if not age("corr.npz") < age("flow.npz") < age("latent_b.ts"):
+        raise SystemExit("run `corr`, `flow` and `export` in this order first")
+    s, use = load_flow(a)
     if not use:
         raise SystemExit("`flow` found no gain: use latent_b.ts for every analysis")
     a.gap = 0
     d = Data(a, one_time=True)
     if not 0 <= a.time < d.nt:
         raise SystemExit(f"--time must be between 0 and {d.nt - 1}")
-    enc, _ = models(a, d)
-    bz = torch.from_numpy(np.load(os.path.join(a.out, "bz_std.npy"))).to(a.device)
-    s = latent_perturbations(a, d, enc, bz, a.time).var(0, unbiased=True)
-    ratio = variance_of_day(s[None], p).sqrt()
+    clim, hours = variance_climate(a, d)
+    day = members(d, a.time).var(0, unbiased=True).cpu()
+    v = target_variance(clim, hours, hours_of_day(a.data, d.nt)[a.time], day, s)
     ts = torch.jit.load(os.path.join(a.out, "latent_b.ts"), map_location="cpu")
-    buf = dict(ts.named_buffers())["bz"]
-    if buf.shape != ratio.shape:
+    buf = dict(ts.named_buffers())["spread"]
+    new = grid_std(v, s["unit"], d)
+    if buf.shape != new.shape:
         raise SystemExit("latent_b.ts does not fit this grid")
+    ratio = (new / buf)[..., d.ny // 8:-(d.ny // 8), d.nx // 8:-(d.nx // 8)]
     with torch.no_grad():
-        buf.copy_((bz[None] * ratio).cpu().to(buf.dtype))
+        buf.copy_(new.to(buf.dtype))
     f = a.file or os.path.join(a.data, "latent_b.ts")
     ts.save(f)
-    print(f"{d.nm} members; std relative to the fixed Bz: median {float(ratio.median()):.2f}, "
-          f"range {float(ratio.min()):.2f} to {float(ratio.max()):.2f}\nwrote {f}")
+    q = np.percentile(ratio.numpy()[:, :, ::4, ::4], [1, 50, 99])
+    print(f"{d.nm} members; std relative to the climate: median {q[1]:.2f}, 98% of the points between "
+          f"{q[0]:.2f} and {q[2]:.2f}\nwrote {f}")
 
 
 def show_samples(a, d, show, variables, h, unit):
@@ -1110,13 +1185,14 @@ class Bundle(nn.Module):
             the control variable is then the identity.
     The fine grid is the network grid refined by `average` (see regrid_mpas.py).
     """
-    def __init__(self, enc, dec, d, bz, avg, names, levels, taper, corr):
+    def __init__(self, enc, dec, d, bz, avg, names, levels, taper, corr, spread):
         super().__init__()
         self.enc, self.dec, self.avg, self.corr = enc, dec, avg, corr
         self.register_buffer("s", d.static()[None].clone())
         self.register_buffer("mean", d.mean[None].clone())
         self.register_buffer("std", d.std[None].clone())
         self.register_buffer("bz", bz[None].clone())
+        self.register_buffer("spread", spread)              # size of the error, see cmd_flow
         self.register_buffer("taper", taper)                # on the fine grid
         self.register_buffer("shape", torch.tensor(
             [d.nc, d.ny * avg, d.nx * avg, bz.shape[0], bz.shape[1], bz.shape[2]]))
@@ -1130,7 +1206,7 @@ class Bundle(nn.Module):
 
     def decode(self, z):
         zb = z.detach()
-        y = self.dec(zb + self.corr(z - zb) * self.bz, self.s) * self.std
+        y = self.dec(zb + self.corr(z - zb) * self.bz, self.s) * self.spread * self.std
         if self.avg > 1:
             y = F.interpolate(y, scale_factor=float(self.avg), mode="bilinear",
                               align_corners=False)
@@ -1168,7 +1244,17 @@ def cmd_export(a):
         print("WARNING: no corr.npz, latent points are treated as independent. Run `corr` first")
     else:
         print(f"horizontal correlation: {kind}")
-    b = Bundle(enc, dec, d, bz, avg, names, levels, taper, corr).eval()
+    spread = torch.ones(1, d.nc, d.ny, d.nx)
+    if os.path.exists(os.path.join(a.out, "flow.npz")):
+        s, use = load_flow(a)
+        if os.path.getmtime(os.path.join(a.out, "flow.npz")) < os.path.getmtime(os.path.join(a.out, "corr.npz")):
+            raise SystemExit("flow.npz is older than corr.npz: run `flow` again")
+        clim, hours = variance_climate(a, d)
+        bz, spread = s["bz"].expand_as(bz), grid_std(target_variance(clim, hours, None, None, s), s["unit"], d)
+        print("size of the error: climate" + (", use `cycle` for that of the day" if use else ""))
+    else:
+        print("WARNING: no flow.npz, the size of the error is nearly the same everywhere. Run `flow` first")
+    b = Bundle(enc, dec, d, bz, avg, names, levels, taper, corr, spread).eval()
     for p in b.parameters():
         p.requires_grad_(False)
     x = d.state(d.split["test"][0], 0)[None] * d.std + d.mean
