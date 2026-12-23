@@ -20,8 +20,11 @@ Example
     --lon0 LON --lat0 LAT --nx 512 --ny 512 --dx 3000 --out DIR
 {time} is the forecast start, {valid} = time + lead.
 
-Use 6-h FORECASTS. Fields needed: theta, qv, uReconstructZonal,
-uReconstructMeridional, surface_pressure and pressure (or pressure_p + pressure_base).
+Use 6-h FORECASTS. Model variables are converted to analysis variables on the source mesh,
+before interpolation. Fields needed:
+  T   temperature, or theta with pressure (or pressure_p + pressure_base)
+  q   spechum, or qv
+  u, v, ps   uReconstructZonal, uReconstructMeridional, surface_pressure
 Mesh files need: latCell, lonCell, zgrid; the target mesh also needs ter, landmask.
 """
 import argparse
@@ -81,6 +84,19 @@ def read(nc, name, keep):
     if nc.variables[name].dimensions[0] == "Time":
         v = v[0]
     return v[keep].astype("f8")
+
+
+def analysis_tq(get, names):
+    """Temperature [K] and specific humidity [kg/kg], from the file or from model variables."""
+    if "temperature" in names:
+        T = get("temperature")
+    else:
+        p = get("pressure") if "pressure" in names else get("pressure_p") + get("pressure_base")
+        T = get("theta") * (p / P0) ** (RD / CP)
+    if "spechum" in names:
+        return T, get("spechum")
+    qv = get("qv")
+    return T, qv / (1 + qv)
 
 
 def vert_weights(zs, zt):
@@ -184,11 +200,8 @@ def main():
                 if d.dimensions["nCells"].size != ncell_src:
                     raise SystemExit(f"{f} is not on the source mesh")
                 g = lambda n: read(d, n, hs.keep)
-                pr = g("pressure") if "pressure" in d.variables else \
-                    g("pressure_p") + g("pressure_base")
-                qv = g("qv")
-                T = hs(g("theta") * (pr / P0) ** (RD / CP))
-                q = hs(qv / (1 + qv))
+                T, q = analysis_tq(g, d.variables)
+                T, q = hs(T), hs(q)
                 u, v = hs(g("uReconstructZonal")), hs(g("uReconstructMeridional"))
                 ps = hs(g("surface_pressure"))
             # hydrostatic surface pressure change for the terrain difference
