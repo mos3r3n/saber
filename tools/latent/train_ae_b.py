@@ -76,6 +76,8 @@ class Res(nn.Module):
 
 
 class Encoder(nn.Module):
+    plain = False                                        # True: EOF model, the network is skipped
+
     def __init__(self, nc, ns, width, nz):
         super().__init__()
         self.eof = nn.Conv2d(nc * DOWN ** 2, nz, 1, bias=False)
@@ -91,11 +93,14 @@ class Encoder(nn.Module):
         self.net = nn.Sequential(*layers)
 
     def forward(self, x, s):
-        return self.post(self.eof(F.pixel_unshuffle(x, DOWN)) + self.net(torch.cat([x, s], 1)))
+        z = self.eof(F.pixel_unshuffle(x, DOWN))
+        return self.post(z if self.plain else z + self.net(torch.cat([x, s], 1)))
 
 
 class Decoder(nn.Module):
     """No skip connections from the encoder: everything passes through z."""
+    plain = False
+
     def __init__(self, nc, ns, width, nz, overlap=1):
         super().__init__()
         # overlap 3: every block also sees the 8 neighbouring latent points, see fit_overlap
@@ -116,6 +121,8 @@ class Decoder(nn.Module):
 
     def forward(self, z, s):
         z = self.pre(z)
+        if self.plain:
+            return F.pixel_shuffle(self.eof(z), DOWN)
         h = self.inp(torch.cat([z, F.avg_pool2d(s, DOWN)], 1))
         for up in self.up:
             h = up(h)
@@ -216,6 +223,7 @@ def models(a, d, load="final.pt"):
         ck = torch.load(os.path.join(a.out, load), map_location="cpu", weights_only=True)
         enc.load_state_dict(ck["enc"])
         dec.load_state_dict(ck["dec"])
+        enc.plain = dec.plain = getattr(a, "eof_only", False)
     return enc.to(a.device), dec.to(a.device)
 
 
@@ -913,6 +921,7 @@ def cmd_corr(a):
 # B = S C S. C comes from the latent space and has the same variance everywhere. S is the standard
 # deviation on the network grid, for every variable and level, and can change with the weather.
 SMOOTH = (1, 2, 4, 8)                                  # radii tried for the variance [grid cells]
+WIDEN, PATTERN = (0, 4, 8, 16), (0.0, 0.25, 0.5, 0.75, 1.0)                  # see static_variance
 
 
 def smooth(x, sigma):
@@ -959,11 +968,28 @@ def variance_climate(a, d):
         return torch.from_numpy(q["var"]), [int(h) for h in q["hours"]]
 
 
+def static_variance(v, s):
+    """Error variance for a B that does not know the day, [c, y, x].
+
+    The mean variance of the training times is smoothed over s["widen"] points, and its pattern is
+    kept only to the part s["pattern"]; the rest is the mean of the area. Both were chosen on later times.
+    """
+    mean, x = v.mean((1, 2), keepdim=True), torch.zeros_like(v)
+    for q in WIDEN:
+        pick = s["widen"] == q
+        if pick.any():
+            x[pick] = smooth(v[pick], q) if q else v[pick]
+    w = s["pattern"][:, None, None]
+    return ((1 - w) * mean + w * x).clamp_min(1e-4 * mean)
+
+
 def target_variance(clim, hours, hour, day, s):
     """Error variance [c, y, x] in normalized units. s: settings of flow.npz, one per channel.
 
     (1 - w) * [(1 - h) * mean of all hours + h * mean of this hour] + w * smoothed variance of the day
     """
+    if hour is None and day is None:
+        return static_variance(clim[0], s)
     v = clim[0]
     if hour in hours:
         h = s["hour"][:, None, None]
@@ -983,6 +1009,11 @@ def load_flow(a):
         if "radius" not in q:
             raise SystemExit("flow.npz is of an older version: run `flow` again")
         s = {n: torch.from_numpy(q[n]).float() for n in ("hour", "day", "radius", "unit", "bz")}
+        old = "pattern" not in q                         # file made before `static_variance` existed
+        s["widen"] = torch.zeros_like(s["day"]) if old else torch.from_numpy(q["widen"]).float()
+        s["pattern"] = torch.ones_like(s["day"]) if old else torch.from_numpy(q["pattern"]).float()
+        if old:
+            print("NOTE: flow.npz has no settings for a static B; run `flow` again if you need one")
         return s, bool(q["use"])
 
 
@@ -1026,8 +1057,15 @@ def cmd_flow(a):
     table = torch.zeros(len(parts), len(SMOOTH), len(weights), d.nc, dtype=torch.float64)
     floor = 1e-4 * clim[0].mean((1, 2), keepdim=True)
     print("choosing the settings on validation times ...", flush=True)
+    mean = clim[0].mean((1, 2), keepdim=True)
+    wide = [(smooth(clim[0], q) if q else clim[0])[:, ::2, ::2] for q in WIDEN]
+    fixed = torch.zeros(len(WIDEN), len(PATTERN), d.nc, dtype=torch.float64)
     for t in d.split["val"]:
         x = members(d, t)
+        h = var(x)[:, ::2, ::2]
+        for a1, q in enumerate(wide):
+            for a2, w in enumerate(PATTERN):
+                fixed[a1, a2] += score(((1 - w) * mean + w * q).maximum(floor), h)
         for i, j in ((x[0::2], x[1::2]), (x[1::2], x[0::2])):
             h, s = var(j)[:, ::2, ::2], var(i)
             sm = [smooth(s, q)[:, ::2, ::2] for q in SMOOTH]
@@ -1042,17 +1080,21 @@ def cmd_flow(a):
     s = {"hour": torch.tensor(parts)[best // (len(SMOOTH) * len(weights))],
          "radius": torch.tensor(SMOOTH).float()[best // len(weights) % len(SMOOTH)],
          "day": torch.tensor(weights)[best % len(weights)]}
+    best = fixed.flatten(0, 1).argmax(0)
+    s["widen"] = torch.tensor(WIDEN).float()[best // len(PATTERN)]
+    s["pattern"] = torch.tensor(PATTERN)[best % len(PATTERN)]
     s = {k: v.to(a.device) for k, v in s.items()}
     dx_km, variables = grid_info(a, d)
     print("chosen, mean over the levels of each variable")
-    print(f"  {'':42s}{'weight of the day':>18s}{'smoothed over':>15s}{'hour of day':>13s}")
+    print(f"  {'':42s}{'weight of the day':>18s}{'smoothed over':>15s}{'hour of day':>13s}"
+          f"{'static: pattern kept':>22s}")
     for v, i, n in variables:
         m = lambda k: float(s[k][i:i + n].mean())
         print(f"  {v:42s}{m('day'):18.2f}{m('radius') * (dx_km or 1):12.0f} {'km' if dx_km else 'dx'}"
-              f"{m('hour'):13.2f}")
+              f"{m('hour'):13.2f}{m('pattern'):22.2f}")
 
     kinds = ("same everywhere", "climate", "climate of the hour", "ensemble as it is",
-             "variance of the day")
+             "variance of the day", "static")
     gain = {k: 0.0 for k in kinds}
     act = []
     for t in d.split["test"]:
@@ -1062,14 +1104,21 @@ def cmd_flow(a):
             h, q = var(j), var(i)
             this = clim[1 + hours.index(hod[t])] if hod[t] in hours else clim[0]
             for k, v in zip(kinds, (clim[0].mean((1, 2), keepdim=True).expand_as(q), clim[0], this,
-                                    q.maximum(floor), target_variance(clim, hours, hod[t], q, s))):
+                                    q.maximum(floor), target_variance(clim, hours, hod[t], q, s),
+                                    static_variance(clim[0], s))):
                 gain[k] = gain[k] + score(v.maximum(floor), h) / (2 * len(d.split["test"]))
     print("TEST, log likelihood per number of the withheld members, gain over 'same everywhere' "
           "(higher is better)")
     for k in kinds:
         print(f"  {k:24s}{float((gain[k] - gain[kinds[0]]).mean()):+8.3f}")
-    use = float((gain[kinds[4]] - torch.maximum(gain[kinds[1]], gain[kinds[2]])).mean()) > 0.002
-    print("RESULT: " + ("the variance of the day is better than the climate, use `cycle`" if use else
+    rel = lambda k: float((gain[k] - gain[kinds[0]]).mean())
+    if rel("static") < 0:
+        s["pattern"] = torch.zeros_like(s["pattern"])
+        print("static B: no pattern of the error size holds on test times, the same size is used everywhere")
+    else:
+        print(f"static B: gain {rel('static'):+.3f}, this error size goes into latent_b.ts")
+    use = rel(kinds[4]) - max(0.0, rel("static"), rel(kinds[1]), rel(kinds[2])) > 0.002
+    print("RESULT: " + ("the variance of the day is better than a static one, use `cycle`" if use else
                         "no real gain from the ensemble of the day, use latent_b.ts for every analysis"))
     np.savez(os.path.join(a.out, "flow.npz"), use=use, unit=unit.cpu().numpy(), bz=bz.cpu().numpy(),
              **{k: v.cpu().numpy() for k, v in s.items()},
@@ -1228,6 +1277,27 @@ class Bundle(nn.Module):
         return y * self.taper
 
 
+class Area:
+    """What the exported model needs to know about its grid, for a grid larger than that of the data.
+    Terrain and land mask are only read by the network, which the EOF model does not have."""
+    def __init__(self, d, ny, nx):
+        self.nc, self.ny, self.nx, self.mean, self.std = d.nc, ny, nx, d.mean, d.std
+        self.s = torch.zeros(d.s.shape[0], ny, nx)
+
+    def static(self):
+        return self.s
+
+
+def extend(v, ny, nx, width=20):
+    """Variance [c, y, x] on a larger grid with the same centre: outside the data it changes from the
+    value at the edge to the mean of the area over `width` points."""
+    j, i = (ny - v.shape[1]) // 2, (nx - v.shape[2]) // 2
+    far = lambda n, p: (p - torch.arange(n)).clamp_min(0) + (torch.arange(n) - (n - 1 - p)).clamp_min(0)
+    w = (torch.maximum(far(ny, j)[:, None], far(nx, i)[None]) / width).clamp(max=1.0)
+    out = F.pad(v[None], (i, i, j, j), mode="replicate")[0]
+    return (1 - w) * out + w * v.mean((1, 2), keepdim=True)
+
+
 def cmd_export(a):
     """Write latent_b.ts, the one file read by the SABER LatentDecoder block."""
     if not hasattr(torch.jit, "trace_module"):
@@ -1254,28 +1324,48 @@ def cmd_export(a):
         if float(taper.max()) < 1:
             raise SystemExit("--taper is wider than half the grid")
         print(f"B falls to zero over the outer {a.taper:g} km of the grid")
-    corr, kind = load_correlation(a, d)
+    full = d
+    if a.size:
+        if not getattr(a, "eof_only", False):
+            raise SystemExit("--size is only possible for the EOF model: the network depends on the terrain")
+        nx, ny = a.size
+        if nx % DOWN or ny % DOWN or nx < d.nx or ny < d.ny:
+            raise SystemExit(f"--size: multiples of {DOWN}, at least {d.nx} {d.ny}")
+        full = Area(d, ny, nx)
+        print(f"grid enlarged from {d.nx} x {d.ny} to {nx} x {ny} points, same centre")
+        if a.taper > 0:
+            taper = edge_taper(ny * avg, nx * avg, g["dx"] / avg, a.taper * 1000)
+    corr, kind = load_correlation(a, full)
     if kind == "missing":
         print("WARNING: no corr.npz, latent points are treated as independent. Run `corr` first")
     else:
         print(f"horizontal correlation: {kind}")
-    spread = torch.ones(1, d.nc, d.ny, d.nx)
+    spread = torch.ones(1, d.nc, full.ny, full.nx)
     if os.path.exists(os.path.join(a.out, "flow.npz")):
         s, use = load_flow(a)
         if os.path.getmtime(os.path.join(a.out, "flow.npz")) < os.path.getmtime(os.path.join(a.out, "corr.npz")):
             raise SystemExit("flow.npz is older than corr.npz: run `flow` again")
         clim, hours = variance_climate(a, d)
-        bz, spread = s["bz"].expand_as(bz), grid_std(target_variance(clim, hours, None, None, s), s["unit"], d)
-        print("size of the error: climate" + (", use `cycle` for that of the day" if use else ""))
+        v = static_variance(clim[0], s)
+        if a.size:
+            v = extend(v, full.ny, full.nx)
+        bz = s["bz"].expand(-1, full.ny // DOWN, full.nx // DOWN)
+        spread = grid_std(v, s["unit"], full)
+        print("size of the error: static" + (", use `cycle` for that of the day" if use else ""))
+    elif a.size:
+        raise SystemExit("--size needs flow.npz: run `flow` first")
     else:
         print("WARNING: no flow.npz, the size of the error is nearly the same everywhere. Run `flow` first")
-    b = Bundle(enc, dec, d, bz, avg, names, levels, taper, corr, spread).eval()
+    b = Bundle(enc, dec, full, bz, avg, names, levels, taper, corr, spread).eval()
     for p in b.parameters():
         p.requires_grad_(False)
     x = d.state(d.split["test"][0], 0)[None] * d.std + d.mean
+    if a.size:
+        j, i = (full.ny - d.ny) // 2, (full.nx - d.nx) // 2
+        x = F.pad(x, (i, i, j, j), mode="replicate")
     x = x.repeat_interleave(avg, 2).repeat_interleave(avg, 3)
     z = b.encode(x)
-    f = os.path.join(a.out, "latent_b.ts")
+    f = a.file or os.path.join(a.out, f"latent_b_{a.size[0]}x{a.size[1]}.ts" if a.size else "latent_b.ts")
     torch.jit.trace_module(b, {"encode": x, "decode": z}).save(f)
     ts = torch.jit.load(f).double()
     b, x = b.double(), x.double()
@@ -1287,10 +1377,10 @@ def cmd_export(a):
     ref = jvp(b.decode, (z,), (dz,))[1]
     if "dx" in g:
         fine, k = g["dx"] / avg, avg * DOWN
-        print(f"SABER yaml, interpolation inner geometry: nx {d.nx * avg}, ny {d.ny * avg}, "
+        print(f"SABER yaml, interpolation inner geometry: nx {full.nx * avg}, ny {full.ny * avg}, "
               f"dx/dy {fine:g}")
-        print(f"SABER yaml, LatentDecoder latent geometry: nx {d.nx // DOWN}, "
-              f"ny {d.ny // DOWN}, dx/dy {fine * k:g}")
+        print(f"SABER yaml, LatentDecoder latent geometry: nx {full.nx // DOWN}, "
+              f"ny {full.ny // DOWN}, dx/dy {fine * k:g}")
     print(f"wrote {f}; TorchScript JVP relative error {float((got-ref).norm()/ref.norm()):.1e}")
 
 
@@ -1332,7 +1422,10 @@ def main():
     p.add_argument("--link", type=int, default=6,
                    help="corr: reach in latent cells of the links between different channels")
     p.add_argument("--time", type=int, default=0, help="cycle: time index in --data")
-    p.add_argument("--file", help="cycle: output file (default: latent_b.ts in --data)")
+    p.add_argument("--file", help="cycle, export: output file (default: latent_b.ts in --data or --out)")
+    p.add_argument("--size", type=int, nargs=2, metavar=("NX", "NY"),
+                   help="export: use the EOF model on a larger grid with the same centre, in network "
+                        "grid points; writes latent_b_NXxNY.ts")
     p.add_argument("--case", type=int, nargs=2, metavar=("TIME", "MEMBER"),
                    help="check: indices of the case to map, e.g. a known convective event "
                         "(default: strongest small scales in the test block)")
