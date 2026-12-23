@@ -32,6 +32,7 @@ import argparse
 import json
 import multiprocessing
 import os
+import time
 from datetime import datetime, timedelta
 
 import netCDF4
@@ -232,6 +233,9 @@ def main():
             done = old["done"]
             print(f"continuing after {done} finished times")
     out = open_memmap(path, "r+") if done else open_memmap(path, "w+", "f4", shape)
+    offset, block = out.offset, int(np.prod(shape[2:])) * 4
+    del out                      # plain writes below: a memory map is slow on parallel file systems
+    out = open(path, "r+b")
 
     def record(n):
         with open(log + ".tmp", "w") as fh:
@@ -245,11 +249,18 @@ def main():
     global one_file
 
     def one_file(f):
-        """Read, convert to analysis variables, interpolate -> [channel, y, x]"""
+        """Read, convert to analysis variables, interpolate -> [channel, y, x], seconds"""
+        t0, t_read = time.time(), [0.0]
+
+        def g(n):
+            t1 = time.time()
+            y = read(d, n, hs.keep)
+            t_read[0] += time.time() - t1
+            return y
+
         with netCDF4.Dataset(f) as d:
             if d.dimensions["nCells"].size != ncell_src:
                 raise ValueError(f"{f} is not on the source mesh")
-            g = lambda n: read(d, n, hs.keep)
             T, q = analysis_tq(g, d.variables)
             T, q = hs(T), hs(q)
             u, v = hs(g("uReconstructZonal")), hs(g("uReconstructMeridional"))
@@ -261,18 +272,30 @@ def main():
         rec = np.concatenate([c[:, ::-1] for c in col] + [ps[:, None]], 1)       # top first
         if not np.isfinite(rec).all():
             raise ValueError(f"non-finite values from {f}")
-        return to_grid(rec).astype("f4")
+        r = to_grid(rec).astype("f4")
+        return r, t_read[0], time.time() - t0
 
     # fork: the workers share the weights instead of copying them
     pool = multiprocessing.get_context("fork").Pool(a.workers) if a.workers > 1 else None
     for it, row in enumerate(files):
         if it < done:
             continue
-        for im, r in enumerate(pool.imap(call_one_file, row) if pool else map(one_file, row)):
-            out[it, im] = r
+        t0, t_write, t_file = time.time(), 0.0, []
+        for im, (r, *sec) in enumerate(pool.imap(call_one_file, row) if pool else map(one_file, row)):
+            t1 = time.time()
+            out.seek(offset + (it * shape[1] + im) * block)
+            out.write(np.ascontiguousarray(r).tobytes())
+            t_write += time.time() - t1
+            t_file.append(sec)
+        t1 = time.time()
         out.flush()
+        os.fsync(out.fileno())
+        t_write += time.time() - t1
         record(it + 1)
-        print(f"{times[it]:%Y-%m-%d %H} done ({it + 1}/{len(times)})", flush=True)
+        print(f"{times[it]:%Y-%m-%d %H} done ({it + 1}/{len(times)})  "
+              f"{time.time() - t0:.0f} s; per file: read {np.mean(t_file, 0)[0]:.1f} s of "
+              f"{np.mean(t_file, 0)[1]:.1f} s; write {t_write:.0f} s", flush=True)
+    out.close()
     if pool:
         pool.close()
     static = to_grid(np.stack([ter_t / 1000.0, 2 * land - 1], 1))
