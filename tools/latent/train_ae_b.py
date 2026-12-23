@@ -374,8 +374,7 @@ def cmd_bz(a):
     c = nb / cov.diagonal()
     print(f"correlation between neighbouring latent points: mean |r| {float(c.abs().mean()):.2f}")
     if c.abs().mean() > 0.2:
-        print("NOTE: a diagonal Bz ignores this; add a short horizontal correlation "
-              "(e.g. a diffusion or NICAS central block) on the latent grid")
+        print("NOTE: a diagonal Bz ignores this; run `corr` before `export`")
 
 
 class Bands:
@@ -598,16 +597,238 @@ def edge_taper(ny, nx, dx, width):
     return (ramp(ny)[:, None] * ramp(nx)).float()[None, None]
 
 
+# ---------------------------------------------------------------- horizontal correlation
+class LatentCorrelation(nn.Module):
+    """U: white noise -> latent field with unit variance and correlation U U^T.
+
+    A convolution with a symmetric square root of the ensemble's latent correlation. With
+    kernel [c, c, k, k] neighbouring points of different channels are correlated too, with
+    [c, 1, k, k] each channel only with itself.
+    """
+    def __init__(self, kernel, ny, nx):
+        super().__init__()
+        self.groups = kernel.shape[0] if kernel.shape[1] == 1 else 1
+        self.pad = kernel.shape[-1] // 2
+        self.register_buffer("kernel", kernel.float())
+        inside = F.conv2d(torch.ones(1, kernel.shape[1], ny, nx, dtype=kernel.dtype),
+                          (kernel ** 2), padding=self.pad)            # variance near the edges
+        self.register_buffer("scale", inside.clamp_min(1e-6).rsqrt().float())
+
+    def forward(self, w):
+        return F.conv2d(w, self.kernel, padding=self.pad, groups=self.groups) * self.scale
+
+
+def lag_correlation(a, d, enc, bz, name, size):
+    """Mean product of latent perturbations, [c, c, lag y, lag x] on a size x size FFT grid."""
+    ly, lx = d.ny // DOWN, d.nx // DOWN
+    acc, n = 0.0, 0
+    for t in d.split[name]:
+        z = []
+        for m in range(d.nm):
+            xb, dx, s = d.batch([(t, m, False, None)])
+            z.append((enc(xb + dx, s) - enc(xb, s))[0] / bz * math.sqrt(d.unbias))
+        f = torch.fft.rfft2(torch.stack(z), s=(size, size)).flatten(2).permute(2, 1, 0)
+        acc, n = acc + (f @ f.conj().transpose(1, 2)).cpu(), n + d.nm        # [k, c, c]
+    c = a.latent
+    r = torch.fft.irfft2(acc.permute(1, 2, 0).reshape(c, c, size, size // 2 + 1),
+                         s=(size, size)) / n
+    one = torch.fft.rfft2(torch.ones(ly, lx, dtype=torch.float64), s=(size, size))
+    count = torch.fft.irfft2(one.abs() ** 2, s=(size, size)).round().clamp_min(1)
+    return r / count.to(r.dtype)
+
+
+def root_kernel(r, reach):
+    """Square-root kernel of the lag correlation r, which is damped to zero at `reach` cells."""
+    c, size = r.shape[0], r.shape[-1]
+    k = torch.fft.fftfreq(size, 1 / size)
+    q = ((k[:, None] ** 2 + k ** 2).sqrt() / reach * 2).clamp(max=2.0)       # Gaspari-Cohn
+    q1 = q.clamp(max=1.0)
+    near = 1 - 5 / 3 * q1 ** 2 + 5 / 8 * q1 ** 3 + q1 ** 4 / 2 - q1 ** 5 / 4
+    q2 = q.clamp(min=1.0)
+    far = (4 - 5 * q2 + 5 / 3 * q2 ** 2 + 5 / 8 * q2 ** 3 - q2 ** 4 / 2 + q2 ** 5 / 12
+           - 2 / (3 * q2))
+    r = r * torch.where(q <= 1, near, far).clamp_min(0)
+    full = r.shape[1] == c and c > 1
+    s = torch.fft.rfft2(r).flatten(2).permute(2, 0, 1)                       # [k, c, c or 1]
+    if full:
+        w, v = torch.linalg.eigh((s + s.conj().transpose(1, 2)) / 2)
+        lost = float(-w.clamp(max=0).sum() / w.clamp(min=0).sum())
+        s = (v * w.clamp_min(0).sqrt()[:, None]) @ v.conj().transpose(1, 2)
+    else:
+        w = s.real
+        lost = float(-w.clamp(max=0).sum() / w.clamp(min=0).sum())
+        s = w.clamp_min(0).sqrt().to(s.dtype)
+    g = torch.fft.irfft2(s.permute(1, 2, 0).reshape(c, -1, size, size // 2 + 1), s=(size, size))
+    g = torch.roll(g, (reach, reach), (2, 3))[:, :, :2 * reach + 1, :2 * reach + 1]
+    g = g.double()
+    if full:                                                    # exact unit covariance at lag 0
+        w, v = torch.linalg.eigh(torch.einsum("abyx,cbyx->ac", g, g))
+        g = torch.einsum("ac,cbyx->abyx", (v * w.clamp_min(1e-8).rsqrt()) @ v.T, g)
+    else:
+        g = g / g.pow(2).sum((1, 2, 3), keepdim=True).sqrt()
+    # conv2d correlates instead of convolving; the kernel at (-y, -x) is the convolution
+    return g.flip(2, 3).contiguous(), lost
+
+
+def distance_correlation(q, lags):
+    """[1, c, y, x] -> [c, lag]: products at a distance, mean of both directions, and variance."""
+    q = q[0]
+    out = [(q ** 2).mean((1, 2))]
+    for k in lags:
+        out.append(((q[:, :, k:] * q[:, :, :-k]).mean((1, 2))
+                    + (q[:, k:] * q[:, :-k]).mean((1, 2))) / 2)
+    return torch.stack(out, 1).double().cpu()
+
+
+def seam(q):
+    """Steps across the edges of latent cells against steps inside them, [2]."""
+    g = (q[..., 1:] - q[..., :-1]) ** 2
+    edge = torch.arange(g.shape[-1]) % DOWN == DOWN - 1
+    return torch.stack([g[..., edge].mean(), g[..., ~edge].mean()]).double().cpu()
+
+
+def cmd_corr(a):
+    """Horizontal correlation of the latent errors, tested on independent times.
+
+    Writes corr.npz, which `export` puts into the model file. Nothing else is changed.
+    """
+    d = Data(a)
+    enc, dec = models(a, d)
+    bz = torch.from_numpy(np.load(os.path.join(a.out, "bz_std.npy"))).to(a.device)
+    ly, lx = d.ny // DOWN, d.nx // DOWN
+    reach = min(a.reach, min(ly, lx) // 2 - 1)
+    size = 2 ** math.ceil(math.log2(max(ly, lx) + reach + 1))
+    dx_km, variables = grid_info(a, d)
+    h = dx_km or 1.0
+    unit = "km" if dx_km else "dx"
+    with torch.no_grad():
+        print(f"latent correlation from {len(d.split['train'])} times x {d.nm} members ...", flush=True)
+        r = lag_correlation(a, d, enc, bz, "train", size)
+        own = r.diagonal().permute(2, 0, 1)                                  # [c, y, x]
+        near = (own[:, 0, 1] + own[:, 1, 0]) / 2 / own[:, 0, 0]
+        print(f"neighbour correlation of a channel with itself, {DOWN * h:g} {unit} apart: "
+              f"min {near.min():.2f}, median {near.median():.2f}, max {near.max():.2f}; "
+              f"negative in {int((near < -0.05).sum())} of {len(near)} channels")
+        x1 = r[:, :, 0, 1]
+        cross = float(1 - (x1.diagonal() ** 2).sum() / (x1 ** 2).sum())
+        print(f"share of neighbour correlation that links different channels: {cross:.0%}")
+        kernels = {}
+        for name, q in (("channel", own[:, None]), ("full", r)):
+            kernels[name], lost = root_kernel(q, reach)
+            print(f"{name:8s} kernel {tuple(kernels[name].shape)}, negative part removed {lost:.1%}")
+        ops = {"none": lambda w: w}
+        for name, g in kernels.items():
+            ops[name] = LatentCorrelation(g, ly, lx).to(a.device)
+
+        # samples of B against the ensemble on test times
+        lags = [k for k in (1, 2, 4, 8, 12, 20, 32) if k < min(d.ny, d.nx) // 3]
+        bands = Bands(d.ny, d.nx, a.device)
+        names = ["ensemble", "resolved"] + list(ops)
+        pw, dc, sm = ({n: 0.0 for n in names} for _ in range(3))
+        show = {}
+        torch.manual_seed(a.seed)
+        for p in perturbations(d, "test", 8):
+            xb, dx, s = d.batch([p])
+            zb = enc(xb, s)
+            f = lambda z: dec(z, s)
+            c = math.sqrt(d.unbias)
+            out = {"ensemble": dx * c, "resolved": jvp(f, (zb,), (enc(xb + dx, s) - zb,))[1] * c}
+            w = torch.randn_like(zb)
+            for n, op in ops.items():
+                out[n] = jvp(f, (zb,), (op(w) * bz,))[1]
+            for n, v in out.items():
+                q = v / d.err
+                pw[n] = pw[n] + bands(q).sum(0).double().cpu()
+                dc[n] = dc[n] + distance_correlation(q, lags)
+                sm[n] = sm[n] + seam(q)
+            show = show or {n: v[0].cpu() for n, v in out.items()}
+
+    print("\nSamples of B against the ensemble, test times. 'resolved' = ensemble after encoder and "
+          "decoder, the best that B can reach.")
+    print("Amplitude relative to the ensemble, by wavelength (want: close to 'resolved')")
+    print(f"  {'wavelength [' + unit + ']':>18s}" + "".join(f"{n:>10s}" for n in names[1:]))
+    miss = {n: 0.0 for n in ops}
+    for b in range(bands.n):
+        hi = f"{bands.edges[b + 1] * h:g}" if b < bands.n - 1 else "domain"
+        v = {n: math.sqrt(pw[n][b] / pw["ensemble"][b]) for n in names[1:]}
+        for n in ops:
+            miss[n] += abs(math.log(max(v[n], 1e-6) / max(v["resolved"], 1e-6))) / bands.n
+        print(f"  {f'{bands.edges[b] * h:g} - ' + hi:>18s}" + "".join(f"{v[n]:10.2f}" for n in names[1:]))
+    print("Step across latent-cell edges / step inside (want: as the ensemble)")
+    print("  " + "  ".join(f"{n} {math.sqrt(sm[n][0] / sm[n][1]):.2f}" for n in names))
+    print("Correlation at a distance (want: as the ensemble)")
+    print(f"  {'':42s}" + "".join(f"{k * h:>7g}" for k in lags) + f"  {unit}")
+    dist = {n: 0.0 for n in ops}
+    count = 0
+    for v, i0, n in variables:
+        for up in ([0] if n == 1 else [0, n // 3, 2 * n // 3]):
+            ch = i0 + n - 1 - up
+            rr = {k: (dc[k][ch, 1:] / dc[k][ch, 0]).numpy() for k in names}
+            tag = v if n == 1 else f"{v[:24]} {up}"
+            for k in ["ensemble"] + list(ops):
+                print(f"  {tag if k == 'ensemble' else '':30s}{k:>12s}"
+                      + "".join(f"{q:7.2f}" for q in rr[k]))
+            for k in ops:
+                dist[k] += float(np.abs(rr[k] - rr["ensemble"]).mean())
+            count += 1
+    print("\nSummary, lower is better")
+    print(f"  {'':10s}{'amplitude error':>18s}{'correlation error':>20s}")
+    for n in ops:
+        print(f"  {n:10s}{miss[n]:18.3f}{dist[n] / count:20.3f}")
+    score = {n: miss[n] + dist[n] / count for n in ops}
+    best = min(score, key=score.get)
+    if a.corr != "auto":
+        best = a.corr
+    if best == "full" and a.corr == "auto" and score["channel"] < 1.05 * score["full"]:
+        best = "channel"                                        # not worth the larger kernel
+    print(f"chosen: {best}" + ("" if a.corr == "auto" else " (set by --corr)"))
+    np.savez(os.path.join(a.out, "corr.npz"), chosen=best, near=near.numpy(), lags=np.array(lags) * h,
+             kernel=kernels[best].numpy() if best != "none" else np.zeros(0),
+             **{f"distance_{n}": dc[n].numpy() for n in names},
+             **{f"power_{n}": pw[n].numpy() for n in names})
+    show_samples(a, d, show, variables, h, unit)
+
+
+def show_samples(a, d, show, variables, h, unit):
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return
+    title = {"ensemble": "Ensemble perturbation", "none": "B sample, no correlation",
+             "channel": "B sample, per channel", "full": "B sample, full"}
+    std = d.std[:, 0, 0].numpy()
+    fig, ax = plt.subplots(len(variables), len(title), squeeze=False, sharex=True, sharey=True,
+                           figsize=(13, 3 * len(variables) + 0.6), constrained_layout=True)
+    for row, (v, i0, n) in zip(ax, variables):
+        c = i0 + n - 1
+        lim = float(np.percentile(np.abs(show["ensemble"][c].numpy() * std[c]), 99.5)) or 1.0
+        for q, k in zip(row, title):
+            im = q.imshow(show[k][c].numpy() * std[c], origin="lower", cmap="RdBu_r", vmin=-lim,
+                          vmax=lim, extent=[0, d.nx * h, 0, d.ny * h])
+        row[0].set_ylabel(v if n == 1 else f"{v}, level 0", fontsize=8)
+        fig.colorbar(im, ax=list(row), shrink=0.85)
+    for q, k in zip(ax[0], title):
+        q.set_title(title[k])
+    fig.supxlabel(unit)
+    fig.savefig(os.path.join(a.out, "corr.png"), dpi=130)
+    print(f"wrote {os.path.join(a.out, 'corr.png')}")
+
+
 class Bundle(nn.Module):
     """Everything the SABER LatentDecoder block needs, in physical units.
 
-    encode: background on the fine grid -> latent state (scaled so that Bz = identity)
-    decode: latent -> fine grid. Only its Jacobian is used, so the mean is left out.
+    encode: background on the fine grid -> latent state z_b
+    decode: latent -> fine grid. Only its Jacobian at z_b is used, so the mean is left out. The
+            Jacobian contains Bz^(1/2) and the horizontal correlation: decode sees
+            z_b + Bz^(1/2) U (z - z_b), with z_b the detached value of z. The covariance of
+            the control variable is then the identity.
     The fine grid is the network grid refined by `average` (see regrid_mpas.py).
     """
-    def __init__(self, enc, dec, d, bz, avg, names, levels, taper):
+    def __init__(self, enc, dec, d, bz, avg, names, levels, taper, corr):
         super().__init__()
-        self.enc, self.dec, self.avg = enc, dec, avg
+        self.enc, self.dec, self.avg, self.corr = enc, dec, avg, corr
         self.register_buffer("s", d.static()[None].clone())
         self.register_buffer("mean", d.mean[None].clone())
         self.register_buffer("std", d.std[None].clone())
@@ -621,10 +842,11 @@ class Bundle(nn.Module):
     def encode(self, x):
         if self.avg > 1:
             x = F.avg_pool2d(x, self.avg)
-        return self.enc((x - self.mean) / self.std, self.s) / self.bz
+        return self.enc((x - self.mean) / self.std, self.s)
 
     def decode(self, z):
-        y = self.dec(z * self.bz, self.s) * self.std
+        zb = z.detach()
+        y = self.dec(zb + self.corr(z - zb) * self.bz, self.s) * self.std
         if self.avg > 1:
             y = F.interpolate(y, scale_factor=float(self.avg), mode="bilinear",
                               align_corners=False)
@@ -657,7 +879,19 @@ def cmd_export(a):
         if float(taper.max()) < 1:
             raise SystemExit("--taper is wider than half the grid")
         print(f"B falls to zero over the outer {a.taper:g} km of the grid")
-    b = Bundle(enc, dec, d, bz, avg, names, levels, taper).eval()
+    f = os.path.join(a.out, "corr.npz")
+    corr = nn.Identity()
+    if os.path.exists(f) and os.path.getmtime(f) < os.path.getmtime(os.path.join(a.out, "final.pt")):
+        raise SystemExit("corr.npz is older than final.pt: run `corr` again")
+    if os.path.exists(f):
+        with np.load(f) as q:
+            kind = str(q["chosen"])
+            if kind != "none":
+                corr = LatentCorrelation(torch.from_numpy(q["kernel"]), d.ny // DOWN, d.nx // DOWN)
+        print(f"horizontal correlation: {kind}")
+    else:
+        print("WARNING: no corr.npz, latent points are treated as independent. Run `corr` first")
+    b = Bundle(enc, dec, d, bz, avg, names, levels, taper, corr).eval()
     for p in b.parameters():
         p.requires_grad_(False)
     x = d.state(d.split["test"][0], 0)[None] * d.std + d.mean
@@ -685,7 +919,7 @@ def cmd_export(a):
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("cmd", choices=["stats", "train", "bz", "check", "export"])
+    p.add_argument("cmd", choices=["stats", "train", "bz", "corr", "check", "export"])
     p.add_argument("--data", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -706,13 +940,17 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--taper", type=float, default=0.0,
                    help="export: width in km over which B falls to zero at the grid edge")
+    p.add_argument("--corr", choices=["auto", "none", "channel", "full"], default="auto",
+                   help="corr: which horizontal correlation to use")
+    p.add_argument("--reach", type=int, default=8,
+                   help="corr: distance in latent cells where the correlation reaches zero")
     p.add_argument("--case", type=int, nargs=2, metavar=("TIME", "MEMBER"),
                    help="check: indices of the case to map, e.g. a known convective event "
                         "(default: strongest small scales in the test block)")
     p.add_argument("--case-level", type=int, default=0, help="check: level to map, counted from the ground (0 = lowest)")
     a = p.parse_args()
     cfg = os.path.join(a.out, "config.json")
-    if a.cmd in ("bz", "check", "export") and os.path.exists(cfg):
+    if a.cmd in ("bz", "corr", "check", "export") and os.path.exists(cfg):
         c = json.load(open(cfg))
         a.width, a.latent = c["width"], c["latent"]
         a.eof_only = c.get("eof_only", False)
