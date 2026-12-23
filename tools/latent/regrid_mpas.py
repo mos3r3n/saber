@@ -117,6 +117,20 @@ def vinterp(a, k, w):
     return (1 - w) * np.take_along_axis(a, k, 1) + w * np.take_along_axis(a, k + 1, 1)
 
 
+def free_cores():
+    """Undo a binding to one core that libraries or the shell may have set before the fork.
+
+    The kernel still limits the process to the cores that the job was given."""
+    try:
+        os.sched_setaffinity(0, range(os.cpu_count()))
+    except (AttributeError, OSError):
+        pass
+
+
+def cores():
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+
+
 def call_one_file(f):
     return one_file(f)          # set in main() before the workers start
 
@@ -276,7 +290,10 @@ def main():
         return r, t_read[0], time.time() - t0
 
     # fork: the workers share the weights instead of copying them
-    pool = multiprocessing.get_context("fork").Pool(a.workers) if a.workers > 1 else None
+    before = cores()
+    free_cores()
+    print(f"{a.workers} workers on {cores()} cores (bound to {before} at the start)", flush=True)
+    pool = multiprocessing.get_context("fork").Pool(a.workers, free_cores) if a.workers > 1 else None
     for it, row in enumerate(files):
         if it < done:
             continue
