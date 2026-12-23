@@ -11,7 +11,7 @@ file, so the central block is `ID`.
 Full documentation, job scripts and tests of these tools: https://github.com/mos3r3n/MPAS-LDA
 
 `check` compares the network with EOFs on independent times: by variable, by wavelength, for the
-strongest 1% of cells, and for one case (`case.png`; choose it with `--case TIME MEMBER1 MEMBER2`).
+strongest 1% of cells, and for one case (`case.png`; choose it with `--case TIME MEMBER`).
 `train --steps 0` keeps the plain EOF model.
 
 ## Build

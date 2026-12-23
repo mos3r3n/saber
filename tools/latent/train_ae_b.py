@@ -3,6 +3,9 @@
 
     B = G(xb) * Bz * G(xb)^T,   G = dD/dz at z = E(xb)
 
+Forecast error is sampled by ensemble perturbations, member minus ensemble mean at the same
+time, as in the ensemble part of a hybrid B.
+
 Designed for a short ensemble archive (e.g. 1 month, 32 members, 6-hourly).
 Both halves are "linear EOF path + neural correction". The EOF path is fitted first
 and the correction starts at zero, so training starts from EOF skill and the saved
@@ -136,6 +139,8 @@ class Data:
         if self.ny % DOWN or self.nx % DOWN:
             raise SystemExit(f"y and x must be divisible by {DOWN}")
         self.split = splits(self.nt, a.gap)
+        self.xm = self.ensemble_mean(a.data)
+        self.unbias = self.nm / (self.nm - 1)        # E[(x_m - mean)^2] = (N - 1) / N * variance
         self.dev = a.device
         if need_stats:
             st = np.load(os.path.join(a.out, "stats.npz"))
@@ -144,11 +149,29 @@ class Data:
             # background error std in NORMALIZED units, per channel
             self.err = torch.from_numpy(st["err"])[None, :, None, None].to(self.dev)
 
+    def ensemble_mean(self, folder):
+        """ensmean.npy [time, channel, y, x], made on first use."""
+        f, src = os.path.join(folder, "ensmean.npy"), os.path.join(folder, "states.npy")
+        shape = (self.nt,) + self.x.shape[2:]
+        if os.path.exists(f) and os.path.getmtime(f) >= os.path.getmtime(src):
+            m = np.load(f, mmap_mode="r")
+            if m.shape == shape:
+                return m
+        print("computing the ensemble mean of every time ...", flush=True)
+        out = np.lib.format.open_memmap(f + ".tmp", "w+", "f4", shape)
+        for t in range(self.nt):
+            out[t] = np.array(self.x[t], dtype="f8").mean(0)
+        out.flush()
+        del out
+        os.replace(f + ".tmp", f)
+        return np.load(f, mmap_mode="r")
+
     def state(self, t, m, box=None):
+        """Normalized member m, or the ensemble mean if m is None."""
         j, i, n = box if box else (0, 0, None)
         sl = (slice(j, j + n), slice(i, i + n)) if n else (slice(None), slice(None))
-        x = torch.from_numpy(np.array(self.x[(t, m, slice(None)) + sl], dtype="f4"))
-        return (x - self.mean) / self.std
+        x = self.xm[(t, slice(None)) + sl] if m is None else self.x[(t, m, slice(None)) + sl]
+        return (torch.from_numpy(np.array(x, dtype="f4")) - self.mean) / self.std
 
     def static(self, box=None):
         if box is None:
@@ -157,17 +180,24 @@ class Data:
         return self.s[:, j:j + n, i:i + n]
 
     def batch(self, items):
-        """items: (t, m1, m2, box) -> xb, dx, static.  dx = member2 - member1."""
-        xb = torch.stack([self.state(t, m1, b) for t, m1, _, b in items])
-        x2 = torch.stack([self.state(t, m2, b) for t, _, m2, b in items])
+        """items: (time, member, about_mean, box) -> xb, dx, static.
+
+        about_mean False: xb = member, dx = mean - member. The member plays the background and
+                          dx is the correction of its error, as in an analysis.
+        about_mean True:  xb = mean, dx = member - mean. The same perturbation, other sign.
+        """
+        x = torch.stack([self.state(t, m, b) for t, m, _, b in items])
+        c = torch.stack([self.state(t, None, b) for t, _, _, b in items])
+        am = torch.tensor([q[2] for q in items])[:, None, None, None]
+        xb, x2 = torch.where(am, c, x), torch.where(am, x, c)
         s = torch.stack([self.static(b) for *_, b in items])
         return xb.to(self.dev), (x2 - xb).to(self.dev), s.to(self.dev)
 
 
-def full_pairs(d, name, per_time):
-    """Full-domain pairs, cyclic so that every member is used equally."""
-    return [(t, m, (m + 1 + t % (d.nm - 1)) % d.nm, None)
-            for t in d.split[name] for m in range(min(per_time, d.nm))]
+def perturbations(d, name, per_time):
+    """Full-domain perturbations; with fewer than all members, rotate through them."""
+    k = min(per_time, d.nm)
+    return [(t, (t * k + m) % d.nm, False, None) for t in d.split[name] for m in range(k)]
 
 
 def models(a, d, load="final.pt"):
@@ -211,11 +241,11 @@ def patches(x):
 def fit_eof(a, d):
     """EOFs of DOWNxDOWN-point, all-channel blocks of training increments (error units)."""
     rng, rows = np.random.default_rng(1), []
-    tr = full_pairs(d, "train", d.nm)
+    tr = perturbations(d, "train", d.nm)
     tr = [tr[q] for q in rng.permutation(len(tr))[:400]]
     take = math.ceil(max(4 * a.latent, a.eof_samples) / len(tr))
     for p in tr:
-        x = patches(d.batch([p])[1] / d.err) / math.sqrt(2)
+        x = patches(d.batch([p])[1] / d.err) * math.sqrt(d.unbias)
         rows.append(x[torch.randperm(len(x), device=x.device)[:take]].cpu())
     X = torch.cat(rows)
     if min(X.shape) < a.latent:
@@ -236,8 +266,7 @@ def losses(enc, dec, d, xb, dx, s):
     zb = enc(xb, s)
     dz = enc(xb + dx, s) - zb
     rec, inc = jvp(lambda z: dec(z, s), (zb,), (dz,))
-    # dx is a member difference: its variance is 2x the error variance
-    return (((rec - xb) / d.err) ** 2).mean(), (((inc - dx) / d.err) ** 2).mean() / 2
+    return (((rec - xb) / d.err) ** 2).mean(), (((inc - dx) / d.err) ** 2).mean() * d.unbias
 
 
 def cmd_train(a):
@@ -257,7 +286,7 @@ def cmd_train(a):
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda k: min(
         (k + 1) / warm, 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * k / total))))
     crop = min(a.crop, d.ny, d.nx) // DOWN * DOWN
-    val = full_pairs(d, "val", 2)
+    val = perturbations(d, "val", 2)
 
     def validate():
         with torch.no_grad():
@@ -277,10 +306,10 @@ def cmd_train(a):
     for k in range(a.steps):
         items = []
         for _ in range(a.batch):
-            m1, m2 = rng.choice(d.nm, 2, replace=False)
             box = (int(rng.integers(0, d.ny - crop + 1)),
                    int(rng.integers(0, d.nx - crop + 1)), crop)
-            items.append((int(rng.choice(d.split["train"])), int(m1), int(m2), box))
+            items.append((int(rng.choice(d.split["train"])), int(rng.integers(d.nm)),
+                          bool(rng.integers(2)), box))
         ls, li = losses(enc, dec, d, *d.batch(items))
         opt.zero_grad()
         (a.state_weight * ls + li).backward()
@@ -311,9 +340,9 @@ def cmd_train(a):
 def latent_stats(d, enc, name):
     var, cov, nb, n = 0.0, 0.0, 0.0, 0
     with torch.no_grad():
-        for p in full_pairs(d, name, d.nm):
+        for p in perturbations(d, name, d.nm):
             xb, dx, s = d.batch([p])
-            dz = ((enc(xb + dx, s) - enc(xb, s)) / math.sqrt(2))[0].double().cpu()
+            dz = ((enc(xb + dx, s) - enc(xb, s)) * math.sqrt(d.unbias))[0].double().cpu()
             f = dz.flatten(1)
             var, cov, n = var + dz ** 2, cov + f @ f.T / f.shape[1], n + 1
             nb = nb + (dz[:, :, 1:] * dz[:, :, :-1]).mean((1, 2))
@@ -340,7 +369,7 @@ def cmd_bz(a):
     bz = a.local_weight * var + (1 - a.local_weight) * var.mean((1, 2), keepdim=True)
     np.save(os.path.join(a.out, "bz_std.npy"), bz.sqrt().numpy().astype("f4"))
     off = (cov - torch.diag(cov.diagonal())).abs().max()
-    print(f"Bz from {n} pairs; max channel correlation after rotation {float(off):.1e}")
+    print(f"Bz from {n} perturbations; max channel correlation after rotation {float(off):.1e}")
     print(f"val/train latent variance ratio {float(vval.mean() / var.mean()):.2f} (want about 1)")
     c = nb / cov.diagonal()
     print(f"correlation between neighbouring latent points: mean |r| {float(c.abs().mean()):.2f}")
@@ -415,14 +444,14 @@ def cmd_check(a):
     dx_km, variables = grid_info(a, d)
     bands = Bands(d.ny, d.nx, a.device)
     box = min(8 * DOWN, d.ny, d.nx) // 4 * 4
-    pairs = full_pairs(d, "test", 8)
+    pairs = perturbations(d, "test", 8)
     if a.case:
-        t, m1, m2 = a.case
+        t, m = a.case
         if t not in d.split["test"]:
             print(f"WARNING: time {t} is outside the test block {d.split['test']}: "
                   "the network may have been trained on it")
-        if not (0 <= t < d.nt and 0 <= m1 < d.nm and 0 <= m2 < d.nm and m1 != m2):
-            raise SystemExit("--case TIME MEMBER1 MEMBER2: index out of range or equal members")
+        if not (0 <= t < d.nt and 0 <= m < d.nm):
+            raise SystemExit("--case TIME MEMBER: index out of range")
 
     def reconstruct(xb, dx, s):
         """Increment after the autoencoder and after EOFs, plus the linearization."""
@@ -471,7 +500,7 @@ def cmd_check(a):
                 print(f"  {v:38s} {rms(ae, tot, sl):8.3f}     {rms(eof, tot, sl):8.3f}")
         ta, te = math.sqrt(strong[1] / strong[0]), math.sqrt(strong[2] / strong[0])
         print(f"  {'strongest 1% of cells':38s} {ta:8.3f}     {te:8.3f}")
-        r, sp = (ae / tot).sqrt().cpu().numpy(), (fake / (tot / 2)).sqrt().cpu().numpy()
+        r, sp = (ae / tot).sqrt().cpu().numpy(), (fake / (tot * d.unbias)).sqrt().cpu().numpy()
         print(f"  worst channels: {[(int(c), round(float(r[c]), 2)) for c in np.argsort(-r)[:5]]}")
 
         unit, h = ("km", dx_km) if dx_km else ("dx", 1)
@@ -495,7 +524,7 @@ def cmd_check(a):
                  band_edges=np.array(bands.edges) * h, **{f"power_{k}": v for k, v in pw.items()})
 
         # One case in detail
-        p = (*a.case, None) if a.case else case[1]
+        p = (*a.case, False, None) if a.case else case[1]
         xb, dx, s = d.batch([p])
         inc, ine = reconstruct(xb, dx, s)[:2]
         j, i = hot_spot(dx / d.err, box)[1:]
@@ -512,18 +541,18 @@ def cmd_check(a):
 
 
 def show_case(a, d, p, where, dx, inc, ine, variables, dx_km):
-    """Numbers and maps for one member difference, with the box of strongest small scales."""
+    """Numbers and maps for one perturbation (member minus mean), with the box of strongest small scales."""
     j, i, n = where
     std = d.std[:, 0, 0].numpy()[:, None, None]
-    full = [v[0].cpu().numpy() * std for v in (dx, inc, ine)]            # physical units
+    full = [-v[0].cpu().numpy() * std for v in (dx, inc, ine)]    # physical, member - mean
     up = a.case_level                                # counted from the ground; data are top first
     if up < 0 or all(up >= c for _, _, c in variables if c > 1):
         raise SystemExit("--case-level is outside the model levels")
     use = [v for v in variables if v[2] == 1 or up < v[2]]
     chans = [i0 if c == 1 else i0 + c - 1 - up for _, i0, c in use]
     names = [v if c == 1 else f"{v}, level {up}" for v, _, c in use]
-    print(f"CASE time {p[0]}, member {p[2]} minus {p[1]}, box y {j}:{j + n} x {i}:{i + n} "
-          f"({'given by --case' if a.case else 'strongest small-scale differences in the test block'})")
+    print(f"CASE time {p[0]}, member {p[1]} minus ensemble mean, box y {j}:{j + n} x {i}:{i + n} "
+          f"({'given by --case' if a.case else 'strongest small scales in the test block'})")
     print(f"  {'in the box':38s} largest value                error ratio")
     print(f"  {'':38s}  truth      AE       EOF        AE    EOF")
     for c, v in zip(chans, names):
@@ -531,7 +560,7 @@ def show_case(a, d, p, where, dx, inc, ine, variables, dx_km):
         k = np.unravel_index(np.abs(t).argmax(), t.shape)                # same point for all
         q = lambda y: math.sqrt(((y - t) ** 2).mean() / max((t ** 2).mean(), 1e-30))
         print(f"  {v:38s} {t[k]:8.3g} {x[k]:8.3g} {e[k]:8.3g}     {q(x):5.2f}  {q(e):5.2f}")
-    np.savez(os.path.join(a.out, "case.npz"), pair=p[:3], box=where, channels=chans,
+    np.savez(os.path.join(a.out, "case.npz"), time_member=p[:2], box=where, channels=chans,
              truth=full[0][chans], autoencoder=full[1][chans], eof=full[2][chans])
     try:
         import matplotlib
@@ -547,7 +576,7 @@ def show_case(a, d, p, where, dx, inc, ine, variables, dx_km):
     for nrow, (row, c, v) in enumerate(zip(ax, chans, names)):
         t, x, e = (u[c] for u in full)
         lim = float(np.percentile(np.abs(t), 99.5)) or 1.0
-        for q, y, title in zip(row, (t, x, e, x - t), ("Member difference", "Autoencoder", "EOF",
+        for q, y, title in zip(row, (t, x, e, x - t), ("Member - mean", "Autoencoder", "EOF",
                                                        "Autoencoder error")):
             im = q.imshow(y, origin="lower", extent=ext, cmap="RdBu_r", vmin=-lim, vmax=lim)
             q.add_patch(plt.Rectangle((i * h, j * h), n * h, n * h, fill=False, lw=1.2))
@@ -677,9 +706,9 @@ def main():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--taper", type=float, default=0.0,
                    help="export: width in km over which B falls to zero at the grid edge")
-    p.add_argument("--case", type=int, nargs=3, metavar=("TIME", "MEMBER1", "MEMBER2"),
+    p.add_argument("--case", type=int, nargs=2, metavar=("TIME", "MEMBER"),
                    help="check: indices of the case to map, e.g. a known convective event "
-                        "(default: strongest small-scale differences in the test block)")
+                        "(default: strongest small scales in the test block)")
     p.add_argument("--case-level", type=int, default=0, help="check: level to map, counted from the ground (0 = lowest)")
     a = p.parse_args()
     cfg = os.path.join(a.out, "config.json")
