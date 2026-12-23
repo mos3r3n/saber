@@ -6,7 +6,8 @@
 
 The target (e.g. 3 km rectangular) mesh only supplies terrain, land mask and level
 heights. Data go straight from the source mesh to the network grid, so they are
-interpolated once, not twice.
+interpolated once, not twice. Without --tgt-mesh, the source mesh supplies its own terrain and
+levels: use this when the analysis mesh does not exist yet.
 
 Writes states.npy, static.npy and grid.json for train_ae_b.py.
 Channels: T, q (specific humidity), u, v on all levels (TOP LEVEL FIRST, the order
@@ -97,8 +98,9 @@ def vinterp(a, k, w):
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    for n in ("src-mesh", "tgt-mesh", "pattern", "start", "end", "out"):
+    for n in ("src-mesh", "pattern", "start", "end", "out"):
         p.add_argument("--" + n, required=True)
+    p.add_argument("--tgt-mesh", help="default: terrain and levels of the source mesh")
     p.add_argument("--members", type=int, required=True)
     p.add_argument("--first-member", type=int, default=1)
     p.add_argument("--every", type=int, default=6, help="hours between cycles")
@@ -137,7 +139,7 @@ def main():
                          "the ensemble must cover the whole network grid")
     zs, ter_s = 0.5 * (zi[:, :-1] + zi[:, 1:]), zi[:, 0]
 
-    with netCDF4.Dataset(a.tgt_mesh) as t:
+    with netCDF4.Dataset(a.tgt_mesh or a.src_mesh) as t:
         ht = Interp(*merc(np.degrees(t["lonCell"][:]), np.degrees(t["latCell"][:]), a.lon0), xt, yt)
         zi = ht(read(t, "zgrid", ht.keep))
         land = ht(read(t, "landmask", ht.keep))
@@ -152,9 +154,12 @@ def main():
               f"so consider --dx {sp * 1000:.0f}")
     if a.dx / 1000 / N > 1.5 * sp:
         print(f"  WARNING: small scales will alias; use --average {round(a.dx / 1000 / sp)}")
-    print(f"network points outside the target mesh: {ht.outside.mean():.1%}, "
-          f"farthest {ht.far / 1000:.0f} km  -> use at least this for "
-          "'regional nn fill distance in km'")
+    if a.tgt_mesh:
+        print(f"network points outside the target mesh: {ht.outside.mean():.1%}, "
+              f"farthest {ht.far / 1000:.0f} km  -> use at least this for "
+              "'regional nn fill distance in km'")
+    else:
+        print("no target mesh: using terrain and levels of the source mesh")
     dz = ter_t - ter_s
     print(f"terrain difference target-source: rms {np.sqrt((dz**2).mean()):.0f} m, "
           f"max {np.abs(dz).max():.0f} m")
