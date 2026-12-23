@@ -676,7 +676,9 @@ def load_correlation(a, d):
     if os.path.getmtime(f) < os.path.getmtime(os.path.join(a.out, "final.pt")):
         raise SystemExit("corr.npz is older than final.pt: run `corr` again")
     with np.load(f) as q:
-        kind = str(q["chosen"])
+        kind = str(q["chosen"]) if a.corr == "auto" else a.corr
+        if kind != str(q["chosen"]) and kind != "none" and f"{kind}_long" not in q:
+            raise SystemExit(f"corr.npz holds only '{q['chosen']}': run `corr` again")
         if kind == "none":
             return nn.Identity(), kind
         if "kernel" in q:                                         # file of an older version
@@ -685,8 +687,10 @@ def load_correlation(a, d):
             parts = (None, k) if k.shape[1] == 1 else (k, one)
             mix = torch.eye(len(k), dtype=k.dtype)
         else:
-            parts = [torch.from_numpy(q[n]) if q[n].size else None for n in ("short", "long")]
-            mix = torch.from_numpy(q["mix"])
+            pre = f"{kind}_" if f"{kind}_long" in q else ""
+            parts = [torch.from_numpy(q[pre + n]) if q[pre + n].size else None
+                     for n in ("short", "long")]
+            mix = torch.from_numpy(q[pre + "mix"])
         return LatentCorrelation(*parts, mix, d.ny // DOWN, d.nx // DOWN), kind
 
 
@@ -866,19 +870,20 @@ def cmd_corr(a):
                 dist[k] += float(np.abs(rr[k] - rr["ensemble"]).mean())
             count += 1
     print("\nSummary, lower is better")
-    print(f"  {'':10s}{'amplitude error':>18s}{'correlation error':>20s}")
+    step = {n: math.sqrt(sm[n][0] / sm[n][1]) for n in names}
+    tile = {n: abs(math.log(step[n] / step["resolved"])) for n in ops}
+    score = {n: miss[n] + dist[n] / count + tile[n] for n in ops}
+    print(f"  {'':10s}{'amplitude error':>18s}{'correlation error':>20s}{'cell-edge error':>18s}"
+          f"{'sum':>8s}")
     for n in ops:
-        print(f"  {n:10s}{miss[n]:18.3f}{dist[n] / count:20.3f}")
-    score = {n: miss[n] + dist[n] / count for n in ops}
+        print(f"  {n:10s}{miss[n]:18.3f}{dist[n] / count:20.3f}{tile[n]:18.3f}{score[n]:8.3f}")
     best = min(score, key=score.get)
     if a.corr != "auto":
         best = a.corr
-    if best == "full" and a.corr == "auto" and score["channel"] < 1.05 * score["full"]:
-        best = "channel"                                        # not worth the larger kernel
     print(f"chosen: {best}" + ("" if a.corr == "auto" else " (set by --corr)"))
     np.savez(os.path.join(a.out, "corr.npz"), chosen=best, near=near.numpy(), lags=np.array(lags) * h,
-             **{n: k.numpy().astype("f4") if k is not None else np.zeros(0)
-                for n, k in zip(("short", "long", "mix"), kernels.get(best, ()))},
+             **{f"{kind}_{n}": k.numpy().astype("f4") if k is not None else np.zeros(0)
+                for kind, q in kernels.items() for n, k in zip(("short", "long", "mix"), q)},
              **{f"distance_{n}": dc[n].numpy() for n in names},
              **{f"power_{n}": pw[n].numpy() for n in names})
     show_samples(a, d, show, variables, h, unit)
@@ -1219,7 +1224,7 @@ def main():
     p.add_argument("--taper", type=float, default=0.0,
                    help="export: width in km over which B falls to zero at the grid edge")
     p.add_argument("--corr", choices=["auto", "none", "channel", "full"], default="auto",
-                   help="corr: which horizontal correlation to use")
+                   help="which horizontal correlation to use; auto = the one `corr` found best")
     p.add_argument("--reach", type=int, default=20,
                    help="corr: distance in latent cells where the correlation reaches zero; it is "
                         "used unchanged up to half of this")
