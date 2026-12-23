@@ -148,6 +148,13 @@ class Data:
             self.std = torch.from_numpy(st["std"])[:, None, None]
             # background error std in NORMALIZED units, per channel
             self.err = torch.from_numpy(st["err"])[None, :, None, None].to(self.dev)
+            # error units of the EOFs: a single-level variable is one channel among hundreds
+            # and would hardly count, so its variance is multiplied by --surface-weight
+            self.eof_err = self.err.clone()
+            if a.surface_weight != 1:
+                for _, i, n in grid_info(a, self)[1]:
+                    if n == 1:
+                        self.eof_err[:, i] /= math.sqrt(a.surface_weight)
 
     def ensemble_mean(self, folder):
         """ensmean.npy [time, channel, y, x], made on first use."""
@@ -245,7 +252,7 @@ def fit_eof(a, d):
     tr = [tr[q] for q in rng.permutation(len(tr))[:400]]
     take = math.ceil(max(4 * a.latent, a.eof_samples) / len(tr))
     for p in tr:
-        x = patches(d.batch([p])[1] / d.err) * math.sqrt(d.unbias)
+        x = patches(d.batch([p])[1] / d.eof_err) * math.sqrt(d.unbias)
         rows.append(x[torch.randperm(len(x), device=x.device)[:take]].cpu())
     X = torch.cat(rows)
     if min(X.shape) < a.latent:
@@ -256,7 +263,7 @@ def fit_eof(a, d):
 
 
 def set_eof(enc, dec, d, V, sd):
-    e = d.err[0, :, 0, 0].cpu().repeat_interleave(DOWN ** 2)      # pixel_unshuffle order
+    e = d.eof_err[0, :, 0, 0].cpu().repeat_interleave(DOWN ** 2)      # pixel_unshuffle order
     with torch.no_grad():
         enc.eof.weight.copy_((V / sd / e[:, None]).T[..., None, None])
         dec.eof.weight.copy_((V * sd * e[:, None])[..., None, None])
@@ -297,7 +304,8 @@ def cmd_train(a):
         torch.save({"enc": enc.state_dict(), "dec": dec.state_dict()},
                    os.path.join(a.out, "best.pt"))
         with open(os.path.join(a.out, "config.json"), "w") as fh:
-            json.dump({"width": a.width, "latent": a.latent, "eof_only": a.steps == 0}, fh)
+            json.dump({"width": a.width, "latent": a.latent, "eof_only": a.steps == 0,
+                   "surface_weight": a.surface_weight}, fh)
 
     start = best = validate()[1]
     save()
@@ -456,9 +464,9 @@ def cmd_check(a):
         """Increment after the autoencoder and after EOFs, plus the linearization."""
         zb = enc(xb, s)
         f = lambda z: dec(z, s)
-        P = patches(dx / d.err) @ V @ V.T
+        P = patches(dx / d.eof_err) @ V @ V.T
         P = P.reshape(1, d.ny // DOWN, d.nx // DOWN, -1).permute(0, 3, 1, 2)
-        return (jvp(f, (zb,), (enc(xb + dx, s) - zb,))[1], F.pixel_shuffle(P, DOWN) * d.err,
+        return (jvp(f, (zb,), (enc(xb + dx, s) - zb,))[1], F.pixel_shuffle(P, DOWN) * d.eof_err,
                 f, zb)
 
     ae = eof = tot = fake = 0.0
@@ -936,6 +944,9 @@ def main():
     p.add_argument("--patience", type=int, default=10)
     p.add_argument("--local-weight", type=float, default=0.3,
                    help="Bz: 0 = one variance per channel, 1 = fully local")
+    p.add_argument("--surface-weight", type=float, default=1.0,
+                   help="train: weight of single-level variables (surface pressure) in the EOFs, "
+                        "in units of one model level")
     p.add_argument("--eof-samples", type=int, default=8000)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--taper", type=float, default=0.0,
@@ -954,6 +965,7 @@ def main():
         c = json.load(open(cfg))
         a.width, a.latent = c["width"], c["latent"]
         a.eof_only = c.get("eof_only", False)
+        a.surface_weight = c.get("surface_weight", 1.0)
     globals()["cmd_" + a.cmd](a)
 
 
