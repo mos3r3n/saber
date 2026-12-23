@@ -723,39 +723,51 @@ def lag_correlation(a, d, enc, bz, name, size):
 def root_kernels(r, reach, link):
     """Kernels (short, long, mix) of a square root of the lag correlation r [c, c, y, x].
 
-    r is used as it is up to reach / 2 cells and falls to zero at `reach`. In spectral space
-    r = P^(1/2) R P^(1/2), with P the spectra of the channels and R their coherence. P^(1/2)
-    gives `long`, R^(1/2) gives `short`, cut at `link` cells. link None: channels independent.
+    r is damped by a Gaussian (0.8 at 0.4 reach, 0.25 at `reach`), which keeps a covariance a
+    covariance. In spectral space r = P^(1/2) R P^(1/2), with P the spectra of the channels and R
+    their coherence. P^(1/2) gives `long`, R^(1/2) gives `short`, cut at `link` cells. link None:
+    channels independent.
     """
     c, size = r.shape[0], r.shape[-1]
     k = torch.fft.fftfreq(size, 1 / size)
-    q = ((k[:, None] ** 2 + k ** 2).sqrt() / reach * 2 - 1).clamp(0, 1)
-    damp = (0.5 * (1 + torch.cos(math.pi * q))).to(r.dtype)
+    damp = torch.exp(-0.5 * (k[:, None] ** 2 + k ** 2) / (0.6 * reach) ** 2).to(r.dtype)
     shape = (size, size // 2 + 1)
 
     def window(s, h):                                   # [n, k] -> lags -h..h, [n, 2h+1, 2h+1]
         g = torch.fft.irfft2(s.reshape(-1, *shape), s=(size, size))
-        return torch.roll(g, (h, h), (1, 2))[:, :2 * h + 1, :2 * h + 1].double()
+        return torch.roll(g, (h, h), (1, 2))[:, :2 * h + 1, :2 * h + 1]
 
-    own = torch.fft.rfft2(r.diagonal().permute(2, 0, 1) * damp).real.flatten(1)            # [c, k]
-    lost = float(-own.clamp(max=0).sum() / own.clamp(min=0).sum())
-    own = own.clamp_min(0)
-    long = window(own.sqrt().to(torch.complex64), reach)[:, None]
-    long = long / long.pow(2).sum((1, 2, 3), keepdim=True).sqrt()
+    def spectrum(g):                                    # inverse of window up to a phase, [n, k]
+        return torch.fft.rfft2(g, s=(size, size)).flatten(1)
+
+    def unit(g):
+        return g / g.pow(2).sum((1, 2), keepdim=True).sqrt()
+
     if link is None:
+        own = torch.fft.rfft2(r.diagonal().permute(2, 0, 1) * damp).real.flatten(1)        # [c, k]
+        lost = float(-own.clamp(max=0).sum() / own.clamp(min=0).sum())
+        long = unit(window(own.clamp_min(0).sqrt().to(torch.complex64), reach)).double()[:, None]
         return (None, long.flip(2, 3).contiguous(), torch.eye(c, dtype=torch.float64)), lost
     s = torch.stack([torch.fft.rfft2(b * damp).flatten(1) for b in r]).permute(2, 0, 1).contiguous()
+    own = torch.zeros(c, len(s))
     neg = pos = 0.0
     for i in range(len(s)):                              # one wavenumber at a time to save memory
-        n = (own[:, i] + 1e-3 * own.mean(1)).rsqrt()
-        w, v = torch.linalg.eigh((s[i] + s[i].conj().T) / 2 * n[:, None] * n)
+        # first make the whole matrix a covariance, then split it: P and R must fit together
+        w, v = torch.linalg.eigh((s[i] + s[i].conj().T) / 2)
         neg, pos = neg - float(w.clamp(max=0).sum()), pos + float(w.clamp(min=0).sum())
+        q = v * w.clamp_min(1e-6 * float(w[-1].clamp_min(1e-12))).sqrt()
+        own[:, i] = q.abs().pow(2).sum(1)
+        q = q / own[:, i].sqrt()[:, None]
+        w, v = torch.linalg.eigh(q @ q.conj().T)
         s[i] = (v * w.clamp_min(0).sqrt()) @ v.conj().T
     short = torch.stack([window(s[:, a].T, link) for a in range(c)])
     del s
+    fs = torch.stack([spectrum(b) for b in short])                                       # [c, c, k]
+    # `long` makes up for what cutting `short` changed in the spectrum of each channel
+    long = window((own / fs.abs().pow(2).sum(1).clamp_min(1e-8)).sqrt().to(torch.complex64), reach)
+    long = unit(long)
     # covariance at the same point of what the two convolutions give -> mix
-    fl = torch.fft.rfft2(long[:, 0].float(), s=(size, size)).flatten(1)
-    fs = torch.stack([torch.fft.rfft2(b.float(), s=(size, size)).flatten(1) for b in short])
+    fl = spectrum(long)
     twice = torch.full(shape, 2.0)
     twice[:, 0] = 1.0
     if size % 2 == 0:
@@ -768,7 +780,8 @@ def root_kernels(r, reach, link):
     w, v = torch.linalg.eigh(cov)
     mix = (v * w.clamp_min(1e-6).rsqrt()) @ v.T
     # conv2d correlates instead of convolving, hence the flips
-    return (short.flip(2, 3).contiguous(), long.flip(2, 3).contiguous(), mix), neg / pos
+    return (short.double().flip(2, 3).contiguous(), long.double()[:, None].flip(2, 3).contiguous(),
+            mix), neg / pos
 
 
 def distance_correlation(q, lags):
@@ -819,6 +832,8 @@ def cmd_corr(a):
             print(f"{name:8s} reach {reach * DOWN * h:g} {unit}"
                   + (f", links between channels {link * DOWN * h:g} {unit}" if link else "")
                   + f", negative part removed {lost:.1%}", flush=True)
+            if lost > 0.1:
+                print(f"WARNING: the {name} correlation had to be changed a lot, do not trust it")
         ops = {"none": lambda w: w}
         for name, g in kernels.items():
             ops[name] = LatentCorrelation(*g, ly, lx).to(a.device)
