@@ -150,21 +150,32 @@ int main(int argc, char ** argv) {
     params.deserialize(conf);
 
     const util::DateTime date("2026-01-01T00:00:00Z");
-    const auto fields = [&](const atlas::FunctionSpace & fs) {
+    // Similar to the mean of the training data in create_mesh_test.py, top level first
+    const auto value = [&](const std::string & name, int jl) {
+      if (name == "air_temperature") return 203.0 + 50.0 * jl;
+      if (name == "water_vapor_mixing_ratio_wrt_moist_air") return jl == 0 ? 2e-5 : jl == 1 ? 0.005 : 0.016;
+      return name == "air_pressure_at_surface" ? 1.005e5 : 0.5;
+    };
+    const auto fields = [&](const atlas::FunctionSpace & fs, const bool reversed = false) {
       oops::FieldSet3D x(date, comm);
       for (const auto & v : vars) {
         atlas::Field f = fs.createField<double>(atlas::option::name(v.name())
                                                 | atlas::option::levels(v.getLevels()));
-        make_view<double, 2>(f).assign(1.0);
+        auto view = make_view<double, 2>(f);
+        for (idx_t jj = 0; jj < view.shape(0); ++jj) {
+          for (idx_t jl = 0; jl < view.shape(1); ++jl) {
+            view(jj, jl) = value(v.name(), reversed ? view.shape(1) - 1 - jl : jl);
+          }
+        }
         x.add(f);
       }
       return x;
     };
 
-    const auto run = [&](const Global & g2) {
+    const auto run = [&](const Global & g2, const bool reversed = false) {
       const atlas::FunctionSpace fs = makeMesh(g2, comm);
       const oops::GeometryData geom(fs, atlas::FieldSet(), true, comm);
-      const oops::FieldSet3D xb = fields(fs);
+      const oops::FieldSet3D xb = fields(fs, reversed);
       return std::make_pair(fs, std::make_unique<saber::latent::LatentDecoder>(
         geom, vars, eckit::LocalConfiguration(), params, xb, xb));
     };
@@ -234,7 +245,13 @@ int main(int argc, char ** argv) {
     comm.allReduceInPlace(rhs, eckit::mpi::sum());
     const double adjoint = std::abs(lhs - rhs) / std::abs(lhs);
 
-    // 3. another order of the cells must be refused (thrown on the root task only)
+    // 3. reversed levels must be refused by all tasks, and another order of the cells
+    bool upsideDown = false;
+    try {
+      run(g, true);
+    } catch (const eckit::Exception & e) {
+      upsideDown = std::string(e.what()).find("reverse order") != std::string::npos;
+    }
     bool refused = true;
     if (comm.size() == 1) {
       Global g2 = g;
@@ -252,9 +269,10 @@ int main(int argc, char ** argv) {
                 << "increment: relative difference to Python " << error << "\n"
                 << "adjoint: relative error " << adjoint << "\n"
                 << "unknown variable: " << unknown << "\n"
+                << "reversed levels refused: " << (upsideDown ? "yes" : "NO") << "\n"
                 << "other mesh refused: " << (refused ? "yes" : "NO") << std::endl;
     }
-    if (error > 1.0e-6 || adjoint > 1.0e-12 || unknown != 0.0 || !refused) status = 1;
+    if (error > 1.0e-6 || adjoint > 1.0e-12 || unknown != 0.0 || !refused || !upsideDown) status = 1;
     }
   }
   atlas::finalize();

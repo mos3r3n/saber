@@ -38,6 +38,8 @@ class LatentDecoderParameters : public SaberBlockParametersBase {
   oops::Parameter<std::string> device{"device", "cpu", this};
   /// Single precision is faster, but too inexact for strict adjoint tests
   oops::Parameter<bool> singlePrecision{"single precision", false, this};
+  /// Stop if the background does not look like the training data (order of levels, units, variables)
+  oops::Parameter<bool> checkBackground{"check background", true, this};
   /// Models on an unstructured mesh: every task computes the cells it owns. false: root task only
   oops::Parameter<bool> distributed{"distributed", true, this};
 
@@ -81,6 +83,8 @@ class LatentDecoder : public SaberOuterBlockBase {
 
   /// Compare the points of an unstructured mesh with those of the model file
   void checkPoints(const oops::GeometryData &) const;
+  /// Compare the mean profiles of the background with those of the training data
+  void checkBackground(const oops::GeometryData &, const oops::FieldSet3D &) const;
   /// Distributed fields -> [channel][point] on the root task
   std::vector<double> gather(const oops::GeometryData &, const oops::Variables &,
                              const oops::FieldSet3D &) const;

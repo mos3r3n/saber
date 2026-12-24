@@ -157,6 +157,8 @@ LatentDecoder::LatentDecoder(const oops::GeometryData & outerGeometryData,
   innerVars_.push_back("latent");
   innerVars_["latent"].setLevels(net_->shape[3]);
 
+  if (params.checkBackground.value()) checkBackground(outerGeometryData, xb);
+
   if (net_->hasPoints && params.distributed.value() && params.device.value() == "cpu") {
     // Linear: no background needed
     net_->model = torch::jit::script::Module();
@@ -188,6 +190,77 @@ LatentDecoder::LatentDecoder(const oops::GeometryData & outerGeometryData,
 // -----------------------------------------------------------------------------
 
 LatentDecoder::~LatentDecoder() = default;
+
+// -----------------------------------------------------------------------------
+
+void LatentDecoder::checkBackground(const oops::GeometryData & geom,
+                                    const oops::FieldSet3D & xb) const {
+  // The file holds the mean of every channel in the training data. The mean of the background must
+  // be similar; it is not if the levels are reversed, or if units or variables differ.
+  const eckit::mpi::Comm & comm = geom.comm();
+  std::vector<double> file(net_->shape[0], 0.0), here(net_->shape[0] + 1, 0.0);
+  int known = 0;
+  if (comm.rank() == root) {
+    known = net_->model.hasattr("mean");
+    if (known) {
+      const torch::Tensor t = net_->model.attr("mean").toTensor().to(torch::kDouble).flatten();
+      known = (t.numel() == net_->shape[0]);
+      if (known) file = Network::out(t);
+    }
+  }
+  comm.broadcast(known, root);
+  if (!known) return;
+  comm.broadcast(file.begin(), file.end(), root);
+  const auto ghost = atlas::array::make_view<int, 1>(geom.functionSpace().ghost());
+  size_t offset = 0;
+  for (const auto & var : channelVars_) {
+    const auto view = atlas::array::make_view<double, 2>(xb[var.name()]);
+    for (atlas::idx_t jj = 0; jj < ghost.shape(0); ++jj) {
+      if (ghost(jj) != 0) continue;
+      for (int jl = 0; jl < var.getLevels(); ++jl) here[offset + jl] += view(jj, jl);
+      if (offset == 0) here.back() += 1.0;
+    }
+    offset += var.getLevels();
+  }
+  comm.allReduceInPlace(here.begin(), here.end(), eckit::mpi::sum());
+  for (size_t jj = 0; jj < file.size(); ++jj) here[jj] /= here.back();
+
+  std::string problem;
+  offset = 0;
+  for (const auto & var : channelVars_) {
+    const int n = var.getLevels();
+    double diff = 0.0, reversed = 0.0, change = 0.0, worst = 0.0;
+    for (int jl = 0; jl < n; ++jl) {
+      const double d = here[offset + jl] - file[offset + jl];
+      diff += d * d;
+      worst = std::max(worst, std::abs(d));
+      reversed += std::pow(here[offset + n - 1 - jl] - file[offset + jl], 2);
+      change += std::pow(file[offset + n - 1 - jl] - file[offset + jl], 2);
+    }
+    oops::Log::info() << "Info     : LatentDecoder: " << var.name() << ", area mean at the first and "
+                      << "last level: background " << here[offset] << " " << here[offset + n - 1]
+                      << ", training " << file[offset] << " " << file[offset + n - 1]
+                      << ", largest difference " << worst << std::endl;
+    // Only variables with a clear vertical structure can show the order of the levels
+    const std::string & name = var.name();
+    const bool temperature = (name == "air_temperature");
+    const bool humidity = (name.find("water_vapor") != std::string::npos);
+    const bool pressure = (name == "air_pressure_at_surface");
+    if ((temperature || humidity) && change > 0.0 && reversed < diff) {
+      problem += " The levels of " + name + " are in the reverse order.";
+    }
+    const double limit = temperature ? 20.0 : humidity ? 0.01 : pressure ? 5000.0 : 50.0;
+    if (worst > limit) {
+      problem += " " + name + " differs by up to " + std::to_string(worst) + ".";
+    }
+    offset += n;
+  }
+  if (!problem.empty()) {
+    throw eckit::UserError("LatentDecoder: the background does not look like the training data."
+      + problem + " Check variables, units and order of the levels, or set 'check background: false'",
+      Here());
+  }
+}
 
 // -----------------------------------------------------------------------------
 

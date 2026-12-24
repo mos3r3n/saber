@@ -52,12 +52,13 @@ f = torch.einsum("ab,byx->abyx", g.to(f.dtype), f)
 r = torch.fft.ifft2(torch.einsum("abyx,cbyx->acyx", f, f.conj())).real
 r = r / r[:, :, 0, 0].diagonal().sqrt()[:, None, None, None] / r[:, :, 0, 0].diagonal().sqrt()[:, None, None]
 corr = T.LatentCorrelation(*T.root_kernels(r, 3, 2)[0], mesh.ly, mesh.lx)
+mean = np.r_[200.0, 250.0, 300.0, 1e-5, 0.004, 0.017, np.full(6, 2.0), 1.0e5]        # top first, as latentMesh.cc
 data = SimpleNamespace(mesh=mesh, nc=nc, std=torch.ones(nc, 1, 1))
 edge = torch.from_numpy(info["edge"]) / 30e3
-b = M.Bundle(data, model, corr, torch.ones(nc, mesh.n), edge.clamp(max=1), np.ones(nc),
+b = M.Bundle(data, model, corr, torch.ones(nc, mesh.n), edge.clamp(max=1), mean,
              ["air_temperature", "water_vapor_mixing_ratio_wrt_moist_air", "eastward_wind",
               "northward_wind", "air_pressure_at_surface"], [nz] * 4 + [1]).eval()
-s = torch.ones(1, nc, 1, mesh.n)
+s = torch.from_numpy(mean).float()[None, :, None, None].expand(1, nc, 1, mesh.n).clone()
 torch.jit.trace_module(b, {"encode": s, "decode": b.encode(s)}).save(os.path.join(here, "latent_mesh.ts"))
 b = b.double()
 z = b.encode(s.double())
