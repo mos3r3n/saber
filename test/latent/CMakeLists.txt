@@ -7,7 +7,7 @@
 message( STATUS "SABER LatentDecoder tests activated" )
 
 file( MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/Data )
-foreach( item testinput testref latent_quench.ts latent_qg.ts )
+foreach( item testinput testref latent_quench.ts latent_qg.ts latent_mesh.ts latent_mesh.txt )
     execute_process( COMMAND ${CMAKE_COMMAND} -E create_symlink
                      ${CMAKE_CURRENT_SOURCE_DIR}/${item}
                      ${CMAKE_CURRENT_BINARY_DIR}/${item} )
@@ -32,6 +32,18 @@ if( ENABLE_QUENCH )
     set_tests_properties( saber_latent_wrong_grid PROPERTIES
                           PASS_REGULAR_EXPRESSION "but the network expects" )
 endif()
+
+# Model side on an unstructured mesh, built and distributed in the same way as in MPAS-JEDI
+ecbuild_add_executable( TARGET  saber_latent_mesh.x
+                        SOURCES latentMesh.cc
+                        LIBS    saber
+                        NOINSTALL )
+foreach( mpi 1 2 4 )
+    ecbuild_add_test( TARGET  saber_latent_mesh_${mpi}
+                      MPI     ${mpi}
+                      OMP     1
+                      COMMAND saber_latent_mesh.x )
+endforeach()
 
 # 3D-Var with the QG toy model, if OOPS is built in the same bundle
 if( TARGET qg AND TARGET qg_forecast.x AND TARGET qg_hofx.x )

@@ -29,7 +29,7 @@ class LatentDecoderParameters : public SaberBlockParametersBase {
   OOPS_CONCRETE_PARAMETERS(LatentDecoderParameters, SaberBlockParametersBase)
 
  public:
-  /// File written by `train_ae_b.py export`
+  /// File written by `train_ae_b.py export` or `train_mesh_b.py export`
   oops::RequiredParameter<std::string> modelPath{"model path", this};
   /// Coarse regional grid carrying the latent channels
   oops::RequiredParameter<eckit::LocalConfiguration> latentGeom{"latent geometry", this};
@@ -47,6 +47,8 @@ class LatentDecoderParameters : public SaberBlockParametersBase {
 ///
 /// B = G(xb) G(xb)^T with G = dD/dz at z = E(xb). The latent variance is inside
 /// the model file, so the central block is ID (or a unit-variance correlation).
+/// The model side is a regular grid or an unstructured mesh (shape nc, 1, number of cells); on a mesh
+/// the points are ordered by their global index and no interpolation block is needed.
 /// The network runs on the root task; fields are gathered and scattered.
 class LatentDecoder : public SaberOuterBlockBase {
  public:
@@ -73,6 +75,8 @@ class LatentDecoder : public SaberOuterBlockBase {
 
   void print(std::ostream &) const override;
 
+  /// Compare the points of an unstructured mesh with those of the model file
+  void checkPoints(const oops::GeometryData &) const;
   /// Distributed fields -> [channel][point] on the root task
   std::vector<double> gather(const oops::GeometryData &, const oops::Variables &,
                              const oops::FieldSet3D &) const;

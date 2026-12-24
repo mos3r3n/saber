@@ -9,6 +9,7 @@
 
 #include "saber/latent/LatentDecoder.h"
 
+#include <cmath>
 #include <sstream>
 
 #include "atlas/array.h"
@@ -139,6 +140,8 @@ LatentDecoder::LatentDecoder(const oops::GeometryData & outerGeometryData,
   innerVars_.push_back("latent");
   innerVars_["latent"].setLevels(net_->shape[3]);
 
+  checkPoints(outerGeometryData);
+
   // Linearize at the background (not the first guess), so B is the same in all outer loops
   const std::vector<double> xbGlobal = gather(outerGeometryData, channelVars_, xb);
   if (outerGeometryData.comm().rank() == root) {
@@ -158,6 +161,42 @@ LatentDecoder::LatentDecoder(const oops::GeometryData & outerGeometryData,
 // -----------------------------------------------------------------------------
 
 LatentDecoder::~LatentDecoder() = default;
+
+// -----------------------------------------------------------------------------
+
+void LatentDecoder::checkPoints(const oops::GeometryData & geom) const {
+  // A model for an unstructured mesh holds the position of every cell. A wrong mesh or another
+  // order of the cells would not be noticed otherwise.
+  if (!net_->model.hasattr("lonlat")) return;
+  oops::Variables var;
+  var.push_back("lonlat");
+  var["lonlat"].setLevels(2);
+  atlas::Field field = geom.functionSpace().createField<double>(
+    atlas::option::name("lonlat") | atlas::option::levels(2));
+  const auto lonlat = atlas::array::make_view<double, 2>(geom.functionSpace().lonlat());
+  auto view = atlas::array::make_view<double, 2>(field);
+  for (atlas::idx_t jj = 0; jj < view.shape(0); ++jj) {
+    view(jj, 0) = lonlat(jj, 0);
+    view(jj, 1) = lonlat(jj, 1);
+  }
+  oops::FieldSet3D fset(validTime_, geom.comm());
+  fset.add(field);
+  const std::vector<double> here = gather(geom, var, fset);
+  if (geom.comm().rank() != root) return;
+  const std::vector<double> file = Network::out(net_->model.attr("lonlat").toTensor());
+  const size_t npt = net_->shape[1] * net_->shape[2];
+  const double deg = M_PI / 180.0;
+  for (size_t jj = 0; jj < npt; ++jj) {
+    const double dlat = here[npt + jj] - file[npt + jj];
+    const double dlon = std::remainder(here[jj] - file[jj], 360.0) * std::cos(file[npt + jj] * deg);
+    if (std::hypot(dlat, dlon) > 1.0e-3) {  // about 100 m
+      throw eckit::UserError("LatentDecoder: cell " + std::to_string(jj + 1) + " is at "
+        + std::to_string(here[jj]) + " " + std::to_string(here[npt + jj]) + " but at "
+        + std::to_string(file[jj]) + " " + std::to_string(file[npt + jj])
+        + " in the model file: it was made for another mesh", Here());
+    }
+  }
+}
 
 // -----------------------------------------------------------------------------
 

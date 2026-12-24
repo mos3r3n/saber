@@ -846,12 +846,7 @@ def cmd_corr(a):
         for name, g in kernels.items():
             ops[name] = LatentCorrelation(*g, ly, lx).to(a.device)
 
-        # samples of B against the ensemble on test times
-        lags = [k for k in (1, 2, 4, 8, 12, 20, 32) if k < min(d.ny, d.nx) // 3]
-        bands = Bands(d.ny, d.nx, a.device)
-        names = ["ensemble", "resolved"] + list(ops)
-        pw, dc, sm = ({n: 0.0 for n in names} for _ in range(3))
-        show = {}
+    def fields():
         torch.manual_seed(a.seed)
         for p in perturbations(d, "test", 8):
             xb, dx, s = d.batch([p])
@@ -862,6 +857,26 @@ def cmd_corr(a):
             w = torch.randn_like(zb)
             for n, op in ops.items():
                 out[n] = jvp(f, (zb,), (op(w) * bz,))[1]
+            yield out
+
+    compare_samples(a, fields(), kernels, near, d, dx_km, variables)
+
+
+def compare_samples(a, fields, kernels, near, d, dx_km, variables):
+    """Samples of B against the ensemble on test times: scores, choice of the correlation, corr.npz.
+
+    fields yields {"ensemble", "resolved", "none", "channel", "full"} -> [1, c, y, x] for every case;
+    d has ny, nx, err [1, c, 1, 1] and std [c, 1, 1].
+    """
+    ops = ["none"] + list(kernels)
+    h, unit = dx_km or 1.0, "km" if dx_km else "dx"
+    with torch.no_grad():
+        lags = [k for k in (1, 2, 4, 8, 12, 20, 32) if k < min(d.ny, d.nx) // 3]
+        bands = Bands(d.ny, d.nx, a.device)
+        names = ["ensemble", "resolved"] + ops
+        pw, dc, sm = ({n: 0.0 for n in names} for _ in range(3))
+        show = {}
+        for out in fields:
             for n, v in out.items():
                 q = v / d.err
                 pw[n] = pw[n] + bands(q).sum(0).double().cpu()
@@ -1051,28 +1066,57 @@ def cmd_flow(a):
         acc = acc.reshape(d.nc, ly, DOWN, lx, DOWN)[:, e:ly - e, :, e:lx - e]
         unit = acc.mean((1, 3)).sqrt()
 
-    # settings per channel, by the Gaussian log likelihood of the withheld members
+    def variances(t):
+        x = members(d, t)
+        return var(x), var(x[0::2]), var(x[1::2])
+
+    s, use, t = fit_flow(a, d, variances, clim, hours, hod, unit, bz)
+
+    # map: spread of the withheld members against samples of B, for the most uneven test time
+    _, v0, v1 = variances(t)
+    maps = {"ensemble": v1.sqrt().cpu()}
+    with torch.no_grad():
+        xb, _, st = d.batch([(t, 0, False, None)])
+        zb, acc = enc(xb, st), 0.0
+        for _ in range(48):
+            acc = acc + sampler(lambda z: dec(z, st), zb) ** 2 / 48
+    for k, v in (("fixed", target_variance(clim, hours, None, None, s)),
+                 ("day", target_variance(clim, hours, hod[t], v0, s))):
+        maps[k] = (acc.sqrt() * grid_std(v, unit, d))[0].cpu()
+    show_spread(a, d, maps, t, *grid_info(a, d))
+
+
+def fit_flow(a, d, variances, clim, hours, hod, unit, bz, cut=(slice(None), slice(None))):
+    """Settings of the error size per channel, their scores, and flow.npz.
+
+    variances(t) -> ensemble variance [c, y, x] of all members, of the even and of the odd ones.
+    cut: part of the grid that is scored. Returns the settings, whether the variance of the day helps,
+    and the test time with the most uneven spread.
+    """
+    # by the Gaussian log likelihood of the withheld members
+    part = lambda q: q[(slice(None),) + cut]
+    thin = lambda q: part(q)[:, ::2, ::2]
     weights, parts = (0.0, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9), (0.0, 0.5, 1.0)
     score = lambda v, h: -0.5 * (v.log() + h / v).flatten(1).mean(1).double().cpu()
-    table = torch.zeros(len(parts), len(SMOOTH), len(weights), d.nc, dtype=torch.float64)
-    floor = 1e-4 * clim[0].mean((1, 2), keepdim=True)
-    print("choosing the settings on validation times ...", flush=True)
+    nc = clim.shape[1]
+    table = torch.zeros(len(parts), len(SMOOTH), len(weights), nc, dtype=torch.float64)
     mean = clim[0].mean((1, 2), keepdim=True)
-    wide = [(smooth(clim[0], q) if q else clim[0])[:, ::2, ::2] for q in WIDEN]
-    fixed = torch.zeros(len(WIDEN), len(PATTERN), d.nc, dtype=torch.float64)
+    floor = 1e-4 * mean
+    print("choosing the settings on validation times ...", flush=True)
+    wide = [thin(smooth(clim[0], q) if q else clim[0]) for q in WIDEN]
+    fixed = torch.zeros(len(WIDEN), len(PATTERN), nc, dtype=torch.float64)
     for t in d.split["val"]:
-        x = members(d, t)
-        h = var(x)[:, ::2, ::2]
+        v_all, v0, v1 = variances(t)
+        h = thin(v_all)
         for a1, q in enumerate(wide):
             for a2, w in enumerate(PATTERN):
                 fixed[a1, a2] += score(((1 - w) * mean + w * q).maximum(floor), h)
-        for i, j in ((x[0::2], x[1::2]), (x[1::2], x[0::2])):
-            h, s = var(j)[:, ::2, ::2], var(i)
-            sm = [smooth(s, q)[:, ::2, ::2] for q in SMOOTH]
-            for a1, part in enumerate(parts):
+        for q, h in ((v0, thin(v1)), (v1, thin(v0))):
+            sm = [thin(smooth(q, r)) for r in SMOOTH]
+            for a1, p in enumerate(parts):
                 c = clim[0] if hod[t] not in hours else \
-                    (1 - part) * clim[0] + part * clim[1 + hours.index(hod[t])]
-                c = c[:, ::2, ::2]
+                    (1 - p) * clim[0] + p * clim[1 + hours.index(hod[t])]
+                c = thin(c)
                 for a2, q in enumerate(sm):
                     for a3, w in enumerate(weights):
                         table[a1, a2, a3] += score(((1 - w) * c + w * q).clamp_min(1e-12).maximum(floor), h)
@@ -1098,15 +1142,14 @@ def cmd_flow(a):
     gain = {k: 0.0 for k in kinds}
     act = []
     for t in d.split["test"]:
-        x = members(d, t)
-        act.append(float((var(x) / clim[0].mean((1, 2), keepdim=True)).mean(0).std()))
-        for i, j in ((x[0::2], x[1::2]), (x[1::2], x[0::2])):
-            h, q = var(j), var(i)
+        v_all, v0, v1 = variances(t)
+        act.append(float(part(v_all / mean).mean(0).std()))
+        for q, h in ((v0, part(v1)), (v1, part(v0))):
             this = clim[1 + hours.index(hod[t])] if hod[t] in hours else clim[0]
-            for k, v in zip(kinds, (clim[0].mean((1, 2), keepdim=True).expand_as(q), clim[0], this,
-                                    q.maximum(floor), target_variance(clim, hours, hod[t], q, s),
+            for k, v in zip(kinds, (mean.expand_as(q), clim[0], this, q,
+                                    target_variance(clim, hours, hod[t], q, s),
                                     static_variance(clim[0], s))):
-                gain[k] = gain[k] + score(v.maximum(floor), h) / (2 * len(d.split["test"]))
+                gain[k] = gain[k] + score(part(v.maximum(floor)), h) / (2 * len(d.split["test"]))
     print("TEST, log likelihood per number of the withheld members, gain over 'same everywhere' "
           "(higher is better)")
     for k in kinds:
@@ -1124,19 +1167,7 @@ def cmd_flow(a):
              **{k: v.cpu().numpy() for k, v in s.items()},
              **{"gain_" + k.replace(" ", "_"): v.numpy() for k, v in gain.items()})
 
-    # map: spread of the withheld members against samples of B, for the most uneven test time
-    t = d.split["test"][int(np.argmax(act))]
-    x = members(d, t)
-    maps = {"ensemble": var(x[1::2]).sqrt().cpu()}
-    with torch.no_grad():
-        xb, _, st = d.batch([(t, 0, False, None)])
-        zb, acc = enc(xb, st), 0.0
-        for _ in range(48):
-            acc = acc + sampler(lambda z: dec(z, st), zb) ** 2 / 48
-    for k, v in (("fixed", target_variance(clim, hours, None, None, s)),
-                 ("day", target_variance(clim, hours, hod[t], var(x[0::2]), s))):
-        maps[k] = (acc.sqrt() * grid_std(v, unit, d))[0].cpu()
-    show_spread(a, d, maps, t, dx_km, variables)
+    return s, use, d.split["test"][int(np.argmax(act))]
 
 
 def show_spread(a, d, maps, t, dx_km, variables):
