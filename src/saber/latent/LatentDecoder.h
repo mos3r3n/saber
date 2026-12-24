@@ -19,6 +19,7 @@
 
 #include "saber/blocks/SaberBlockParametersBase.h"
 #include "saber/blocks/SaberOuterBlockBase.h"
+#include "saber/latent/MeshDecoder.h"
 
 namespace saber {
 namespace latent {
@@ -37,6 +38,8 @@ class LatentDecoderParameters : public SaberBlockParametersBase {
   oops::Parameter<std::string> device{"device", "cpu", this};
   /// Single precision is faster, but too inexact for strict adjoint tests
   oops::Parameter<bool> singlePrecision{"single precision", false, this};
+  /// Models on an unstructured mesh: every task computes the cells it owns. false: root task only
+  oops::Parameter<bool> distributed{"distributed", true, this};
 
   oops::Variables mandatoryActiveVars() const override {return oops::Variables();}
 };
@@ -49,7 +52,8 @@ class LatentDecoderParameters : public SaberBlockParametersBase {
 /// the model file, so the central block is ID (or a unit-variance correlation).
 /// The model side is a regular grid or an unstructured mesh (shape nc, 1, number of cells); on a mesh
 /// the points are ordered by their global index and no interpolation block is needed.
-/// The network runs on the root task; fields are gathered and scattered.
+/// Models on a mesh are applied by all tasks, see MeshDecoder.
+/// Otherwise the network runs on the root task; fields are gathered and scattered.
 class LatentDecoder : public SaberOuterBlockBase {
  public:
   static const std::string classname() {return "saber::latent::LatentDecoder";}
@@ -89,6 +93,7 @@ class LatentDecoder : public SaberOuterBlockBase {
   oops::Variables channelVars_;  // outer variables in the network's channel order
   oops::Variables zeroVars_;     // outer variables the network does not know
   std::unique_ptr<Network> net_;
+  std::unique_ptr<MeshDecoder> mesh_;
 };
 
 // -----------------------------------------------------------------------------

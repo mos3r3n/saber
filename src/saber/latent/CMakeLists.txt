@@ -5,6 +5,8 @@ if( Torch_FOUND )
     list( APPEND latent_src_files_list
     LatentDecoder.h
     LatentDecoder.cc
+    MeshDecoder.h
+    MeshDecoder.cc
     )
 endif()
 

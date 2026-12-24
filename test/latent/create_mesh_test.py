@@ -43,8 +43,15 @@ D = torch.randn(size, nl * 9) * 0.1
 model = M.Model(mesh, E, D, torch.ones(nc))
 lag = torch.arange(24)
 lag = torch.minimum(lag, 24 - lag).float()
-r = torch.exp(-(lag[:, None] ** 2 + lag ** 2) / 4)[None, None] * torch.eye(nl)[..., None, None]
-corr = T.LatentCorrelation(*T.root_kernels(r, 3, None)[0], mesh.ly, mesh.lx)
+# correlation with links between the channels that are not symmetric in space
+shift = torch.stack([torch.roll(torch.exp(-(lag[:, None] ** 2 + lag ** 2) / w), (s, 1 - s), (0, 1))
+                     for w, s in ((3, 0), (5, 1), (4, 1), (6, 0))])
+f = torch.fft.fft2(shift + 0.0)
+g = torch.randn(nl, nl) * 0.4 + torch.eye(nl)
+f = torch.einsum("ab,byx->abyx", g.to(f.dtype), f)
+r = torch.fft.ifft2(torch.einsum("abyx,cbyx->acyx", f, f.conj())).real
+r = r / r[:, :, 0, 0].diagonal().sqrt()[:, None, None, None] / r[:, :, 0, 0].diagonal().sqrt()[:, None, None]
+corr = T.LatentCorrelation(*T.root_kernels(r, 3, 2)[0], mesh.ly, mesh.lx)
 data = SimpleNamespace(mesh=mesh, nc=nc, std=torch.ones(nc, 1, 1))
 edge = torch.from_numpy(info["edge"]) / 30e3
 b = M.Bundle(data, model, corr, torch.ones(nc, mesh.n), edge.clamp(max=1), np.ones(nc),

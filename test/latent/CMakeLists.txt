@@ -38,7 +38,7 @@ ecbuild_add_executable( TARGET  saber_latent_mesh.x
                         SOURCES latentMesh.cc
                         LIBS    saber
                         NOINSTALL )
-foreach( mpi 1 2 4 )
+foreach( mpi 1 2 5 )
     ecbuild_add_test( TARGET  saber_latent_mesh_${mpi}
                       MPI     ${mpi}
                       OMP     1

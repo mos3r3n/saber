@@ -169,6 +169,11 @@ int main(int argc, char ** argv) {
         geom, vars, eckit::LocalConfiguration(), params, xb, xb));
     };
 
+    // The root task alone, then all tasks
+    for (const bool distributed : {false, true}) {
+    params = saber::latent::LatentDecoderParameters();
+    conf.set("distributed", distributed);
+    params.deserialize(conf);
     // 1. increment of a known latent field
     const atlas::FunctionSpace fs = makeMesh(g, comm);
     const oops::GeometryData geom(fs, atlas::FieldSet(), true, comm);
@@ -243,12 +248,14 @@ int main(int argc, char ** argv) {
       }
     }
     if (comm.rank() == 0) {
-      std::cout << "increment: relative difference to Python " << error << "\n"
+      std::cout << (distributed ? "all tasks" : "root task only") << "\n"
+                << "increment: relative difference to Python " << error << "\n"
                 << "adjoint: relative error " << adjoint << "\n"
                 << "unknown variable: " << unknown << "\n"
                 << "other mesh refused: " << (refused ? "yes" : "NO") << std::endl;
     }
     if (error > 1.0e-6 || adjoint > 1.0e-12 || unknown != 0.0 || !refused) status = 1;
+    }
   }
   atlas::finalize();
   return status;

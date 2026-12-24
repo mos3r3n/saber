@@ -46,6 +46,7 @@ struct LatentDecoder::Network {
   torch::jit::script::Module model;
   torch::Device device{torch::kCPU};
   torch::Dtype dtype{torch::kDouble};
+  bool hasPoints = false;      // position of every cell: a linear model on an unstructured mesh
   std::vector<int64_t> shape;  // nc, ny, nx, nz, latent ny, latent nx
   // Graph linearized at z = E(xb), built once and reused at every iteration
   torch::Tensor z, y, u, gtu;
@@ -96,19 +97,33 @@ LatentDecoder::LatentDecoder(const oops::GeometryData & outerGeometryData,
 {
   oops::Log::trace() << classname() << "::LatentDecoder starting" << std::endl;
 
-  // Every task reads the file for its metadata; only the root task runs the network
-  try {
-    net_->model = torch::jit::load(params.modelPath.value(), torch::kCPU);
-  } catch (const c10::Error & e) {
+  // The root task reads the file and tells the others what it holds
+  const eckit::mpi::Comm & comm = outerGeometryData.comm();
+  std::vector<int64_t> levels, nameCodes, size{-1, 0, 0, 0};
+  std::string message;
+  if (comm.rank() == root) {
+    try {
+      net_->model = torch::jit::load(params.modelPath.value(), torch::kCPU);
+      net_->shape = toVector(net_->model.attr("shape").toTensor());
+      levels = toVector(net_->model.attr("levels").toTensor());
+      nameCodes = toVector(net_->model.attr("names").toTensor());
+      const int64_t n0 = net_->shape.size(), n1 = levels.size(), n2 = nameCodes.size();
+      size = {n0, n1, n2, net_->model.hasattr("lonlat")};
+    } catch (const c10::Error & e) {
+      message = e.what_without_backtrace();
+    }
+  }
+  comm.broadcast(size.begin(), size.end(), root);
+  if (size[0] < 0) {
     throw eckit::UserError("LatentDecoder: cannot read " + params.modelPath.value() + ": "
-                           + e.what_without_backtrace(), Here());
+                           + message, Here());
   }
-  net_->shape = toVector(net_->model.attr("shape").toTensor());
-  const std::vector<int64_t> levels = toVector(net_->model.attr("levels").toTensor());
-  std::string names;
-  for (const int64_t c : toVector(net_->model.attr("names").toTensor())) {
-    names.push_back(static_cast<char>(c));
-  }
+  net_->shape.resize(size[0]);
+  levels.resize(size[1]);
+  nameCodes.resize(size[2]);
+  net_->hasPoints = size[3];
+  for (auto * v : {&net_->shape, &levels, &nameCodes}) comm.broadcast(v->begin(), v->end(), root);
+  const std::string names(nameCodes.begin(), nameCodes.end());
 
   // Channel order comes from the file. Outer variables unknown to the network (for example
   // hydrometeors) get zero covariance here, leaving them to other hybrid components.
@@ -135,10 +150,22 @@ LatentDecoder::LatentDecoder(const oops::GeometryData & outerGeometryData,
 
   // Latent grid
   const interpolation::Geometry geom(params.latentGeom.value(), outerGeometryData.comm());
+  // Nothing is interpolated from it if the model side is a mesh. OOPS then need not build a mesh of
+  // it, which fails for some numbers of tasks.
   innerGeomData_.reset(new oops::GeometryData(geom.functionSpace(), geom.fields(), true,
-                                              outerGeometryData.comm()));
+                                              outerGeometryData.comm(), !net_->hasPoints));
   innerVars_.push_back("latent");
   innerVars_["latent"].setLevels(net_->shape[3]);
+
+  if (net_->hasPoints && params.distributed.value() && params.device.value() == "cpu") {
+    // Linear: no background needed
+    net_->model = torch::jit::script::Module();
+    mesh_ = std::make_unique<MeshDecoder>(params.modelPath.value(), outerGeometryData, channelVars_,
+                                          innerGeomData_->functionSpace(),
+                                          params.singlePrecision.value());
+    oops::Log::trace() << classname() << "::LatentDecoder done" << std::endl;
+    return;
+  }
 
   checkPoints(outerGeometryData);
 
@@ -167,7 +194,7 @@ LatentDecoder::~LatentDecoder() = default;
 void LatentDecoder::checkPoints(const oops::GeometryData & geom) const {
   // A model for an unstructured mesh holds the position of every cell. A wrong mesh or another
   // order of the cells would not be noticed otherwise.
-  if (!net_->model.hasattr("lonlat")) return;
+  if (!net_->hasPoints) return;
   oops::Variables var;
   var.push_back("lonlat");
   var["lonlat"].setLevels(2);
@@ -202,9 +229,13 @@ void LatentDecoder::checkPoints(const oops::GeometryData & geom) const {
 
 void LatentDecoder::multiply(oops::FieldSet3D & fset) const {
   oops::Log::trace() << classname() << "::multiply starting" << std::endl;
-  std::vector<double> v = gather(*innerGeomData_, innerVars_, fset);
-  if (outerGeometryData_.comm().rank() == root) v = net_->forward(v);
-  fset.fieldSet() = scatter(outerGeometryData_, channelVars_, v);
+  if (mesh_) {
+    fset.fieldSet() = mesh_->multiply(fset["latent"]);
+  } else {
+    std::vector<double> v = gather(*innerGeomData_, innerVars_, fset);
+    if (outerGeometryData_.comm().rank() == root) v = net_->forward(v);
+    fset.fieldSet() = scatter(outerGeometryData_, channelVars_, v);
+  }
   for (const auto & var : zeroVars_) {
     atlas::Field field = outerGeometryData_.functionSpace().createField<double>(
       atlas::option::name(var.name()) | atlas::option::levels(var.getLevels()));
@@ -219,9 +250,15 @@ void LatentDecoder::multiply(oops::FieldSet3D & fset) const {
 
 void LatentDecoder::multiplyAD(oops::FieldSet3D & fset) const {
   oops::Log::trace() << classname() << "::multiplyAD starting" << std::endl;
-  std::vector<double> v = gather(outerGeometryData_, channelVars_, fset);
-  if (outerGeometryData_.comm().rank() == root) v = net_->adjoint(v);
-  fset.fieldSet() = scatter(*innerGeomData_, innerVars_, v);
+  if (mesh_) {
+    atlas::FieldSet result;
+    result.add(mesh_->multiplyAD(fset.fieldSet()));
+    fset.fieldSet() = result;
+  } else {
+    std::vector<double> v = gather(outerGeometryData_, channelVars_, fset);
+    if (outerGeometryData_.comm().rank() == root) v = net_->adjoint(v);
+    fset.fieldSet() = scatter(*innerGeomData_, innerVars_, v);
+  }
   oops::Log::trace() << classname() << "::multiplyAD done" << std::endl;
 }
 
