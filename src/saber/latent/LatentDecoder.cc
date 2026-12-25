@@ -109,8 +109,10 @@ LatentDecoder::LatentDecoder(const oops::GeometryData & outerGeometryData,
       nameCodes = toVector(net_->model.attr("names").toTensor());
       const int64_t n0 = net_->shape.size(), n1 = levels.size(), n2 = nameCodes.size();
       size = {n0, n1, n2, net_->model.hasattr("lonlat")};
-    } catch (const c10::Error & e) {
-      message = e.what_without_backtrace();
+    } catch (const std::exception & e) {
+      const std::string text = e.what();  // the first line; the rest is a backtrace of torch
+      message = text.substr(0, text.find('\n'));
+      size[0] = -1;
     }
   }
   comm.broadcast(size.begin(), size.end(), root);
@@ -199,6 +201,7 @@ void LatentDecoder::checkBackground(const oops::GeometryData & geom,
   // be similar; it is not if the levels are reversed, or if units or variables differ.
   const eckit::mpi::Comm & comm = geom.comm();
   std::vector<double> file(net_->shape[0], 0.0), here(net_->shape[0] + 1, 0.0);
+  int64_t bad = 0;  // missing values are huge numbers
   int known = 0;
   if (comm.rank() == root) {
     known = net_->model.hasattr("mean");
@@ -217,12 +220,24 @@ void LatentDecoder::checkBackground(const oops::GeometryData & geom,
     const auto view = atlas::array::make_view<double, 2>(xb[var.name()]);
     for (atlas::idx_t jj = 0; jj < ghost.shape(0); ++jj) {
       if (ghost(jj) != 0) continue;
-      for (int jl = 0; jl < var.getLevels(); ++jl) here[offset + jl] += view(jj, jl);
+      for (int jl = 0; jl < var.getLevels(); ++jl) {
+        if (std::isfinite(view(jj, jl)) && std::abs(view(jj, jl)) < 1.0e20) {
+          here[offset + jl] += view(jj, jl);
+        } else {
+          ++bad;
+        }
+      }
       if (offset == 0) here.back() += 1.0;
     }
     offset += var.getLevels();
   }
   comm.allReduceInPlace(here.begin(), here.end(), eckit::mpi::sum());
+  comm.allReduceInPlace(bad, eckit::mpi::sum());
+  if (bad > 0) {
+    throw eckit::UserError("LatentDecoder: the background has " + std::to_string(bad)
+      + " missing or invalid values. If it is interpolated to a regular grid, some points are too far "
+      "from the mesh: increase 'regional nn fill distance in km'", Here());
+  }
   for (size_t jj = 0; jj < file.size(); ++jj) here[jj] /= here.back();
 
   std::string problem;
@@ -266,8 +281,8 @@ void LatentDecoder::checkBackground(const oops::GeometryData & geom,
 
 void LatentDecoder::checkPoints(const oops::GeometryData & geom) const {
   // A model for an unstructured mesh holds the position of every cell. A wrong mesh or another
-  // order of the cells would not be noticed otherwise.
-  if (!net_->hasPoints) return;
+  // order of the cells would not be noticed otherwise. A regular grid must run eastward first and
+  // then northward, with nx and ny as in the file.
   oops::Variables var;
   var.push_back("lonlat");
   var["lonlat"].setLevels(2);
@@ -283,8 +298,23 @@ void LatentDecoder::checkPoints(const oops::GeometryData & geom) const {
   fset.add(field);
   const std::vector<double> here = gather(geom, var, fset);
   if (geom.comm().rank() != root) return;
-  const std::vector<double> file = Network::out(net_->model.attr("lonlat").toTensor());
   const size_t npt = net_->shape[1] * net_->shape[2];
+  if (!net_->hasPoints) {
+    const size_t nx = net_->shape[2];
+    const double * lon = here.data();
+    const double * lat = lon + npt;
+    if (nx > 1 && npt > nx) {
+      const double step = lat[nx] - lat[0];
+      if (!(step > 0.0) || std::remainder(lon[1] - lon[0], 360.0) <= 0.0
+          || std::abs(lat[nx - 1] - lat[0]) > 0.5 * step || std::abs(lon[nx] - lon[0]) > 0.5 * step) {
+        throw eckit::UserError("LatentDecoder: the grid in the yaml does not run eastward and then "
+          "northward with nx = " + std::to_string(nx) + " and ny = " + std::to_string(npt / nx)
+          + ". Are nx and ny exchanged, or is 'y_numbering: 1' missing?", Here());
+      }
+    }
+    return;
+  }
+  const std::vector<double> file = Network::out(net_->model.attr("lonlat").toTensor());
   const double deg = M_PI / 180.0;
   for (size_t jj = 0; jj < npt; ++jj) {
     const double dlat = here[npt + jj] - file[npt + jj];

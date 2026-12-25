@@ -81,7 +81,8 @@ class LatentDecoder : public SaberOuterBlockBase {
 
   void print(std::ostream &) const override;
 
-  /// Compare the points of an unstructured mesh with those of the model file
+  /// Compare the points of an unstructured mesh with those of the model file, or the order of the
+  /// points of a regular grid
   void checkPoints(const oops::GeometryData &) const;
   /// Compare the mean profiles of the background with those of the training data
   void checkBackground(const oops::GeometryData &, const oops::FieldSet3D &) const;

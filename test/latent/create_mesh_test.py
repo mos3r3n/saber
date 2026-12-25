@@ -1,6 +1,8 @@
 """Make latent_mesh.ts and latent_mesh.txt for latentMesh.cc: a small irregular mesh with a random model.
 
   python create_mesh_test.py          needs torch 2.12.1, scipy, and ../../tools/latent
+
+A larger case, not in the repository: create_mesh_test.py FOLDER RADIUS_KM SPACING_KM LEVELS LATENT
 """
 import os
 import sys
@@ -20,7 +22,9 @@ import train_mesh_b as M  # noqa: E402
 
 rng = np.random.default_rng(0)
 torch.manual_seed(0)
-R, half, h, nz, nl, p = P.R, 130e3, 7e3, 3, 4, 3
+arg = sys.argv[1:] or [here, 130, 7, 3, 4]
+here = arg[0]
+R, half, h, nz, nl, p = P.R, float(arg[1]) * 1e3, float(arg[2]) * 1e3, int(arg[3]), int(arg[4]), 3
 g = np.arange(-half, half + h, h)
 x, y = np.meshgrid(g, g)
 x = x + (np.arange(len(x)) % 2)[:, None] * h / 2
@@ -45,14 +49,15 @@ lag = torch.arange(24)
 lag = torch.minimum(lag, 24 - lag).float()
 # correlation with links between the channels that are not symmetric in space
 shift = torch.stack([torch.roll(torch.exp(-(lag[:, None] ** 2 + lag ** 2) / w), (s, 1 - s), (0, 1))
-                     for w, s in ((3, 0), (5, 1), (4, 1), (6, 0))])
+                     for w, s in ((3 + k % 4, k % 2) for k in range(nl))])
 f = torch.fft.fft2(shift + 0.0)
 g = torch.randn(nl, nl) * 0.4 + torch.eye(nl)
 f = torch.einsum("ab,byx->abyx", g.to(f.dtype), f)
 r = torch.fft.ifft2(torch.einsum("abyx,cbyx->acyx", f, f.conj())).real
 r = r / r[:, :, 0, 0].diagonal().sqrt()[:, None, None, None] / r[:, :, 0, 0].diagonal().sqrt()[:, None, None]
 corr = T.LatentCorrelation(*T.root_kernels(r, 3, 2)[0], mesh.ly, mesh.lx)
-mean = np.r_[200.0, 250.0, 300.0, 1e-5, 0.004, 0.017, np.full(6, 2.0), 1.0e5]        # top first, as latentMesh.cc
+s = np.linspace(0, 1, nz)
+mean = np.r_[200 + 100 * s, 1e-5 + 0.017 * s ** 2, np.full(2 * nz, 2.0), 1.0e5]        # top first, as latentMesh.cc
 data = SimpleNamespace(mesh=mesh, nc=nc, std=torch.ones(nc, 1, 1))
 edge = torch.from_numpy(info["edge"]) / 30e3
 b = M.Bundle(data, model, corr, torch.ones(nc, mesh.n), edge.clamp(max=1), mean,

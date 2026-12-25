@@ -7,6 +7,8 @@
 // increment against the values from Python, adjoint, and refusal of another mesh.
 // Files: latent_mesh.ts and latent_mesh.txt, made by create_mesh_test.py.
 
+#include <cfenv>  // NOLINT(build/c++11)
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -105,6 +107,10 @@ int main(int argc, char ** argv) {
   eckit::Main::initialise(argc, argv);
   atlas::initialize(argc, argv);
   int status = 0;
+  // Invalid operations stop the program, as in applications with OOPS_TRAPFPE=1
+#ifdef __GLIBC__
+  feenableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+#endif
   {
     const eckit::mpi::Comm & comm = eckit::mpi::comm();
     Global g;
@@ -152,8 +158,8 @@ int main(int argc, char ** argv) {
     const util::DateTime date("2026-01-01T00:00:00Z");
     // Similar to the mean of the training data in create_mesh_test.py, top level first
     const auto value = [&](const std::string & name, int jl) {
-      if (name == "air_temperature") return 203.0 + 50.0 * jl;
-      if (name == "water_vapor_mixing_ratio_wrt_moist_air") return jl == 0 ? 2e-5 : jl == 1 ? 0.005 : 0.016;
+      if (name == "air_temperature") return 203.0 + 100.0 * jl / (nz - 1);
+      if (name == "water_vapor_mixing_ratio_wrt_moist_air") return 0.016 * std::pow(1.0 * jl / (nz - 1), 2);
       return name == "air_pressure_at_surface" ? 1.005e5 : 0.5;
     };
     const auto fields = [&](const atlas::FunctionSpace & fs, const bool reversed = false) {

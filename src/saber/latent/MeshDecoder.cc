@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 
 #include "atlas/array.h"
@@ -32,6 +33,20 @@ constexpr int64_t zero = 0, one = 1;
 using atlas::array::make_view;
 using atlas::idx_t;
 using torch::indexing::Slice;
+
+/// Libtorch starts one thread per core if nothing else is said, which is far too many when every
+/// core has its own MPI task. Unless OMP_NUM_THREADS is set, use one thread, and restore the number
+/// afterwards because OpenMP shares it with the rest of the program.
+class Threads {
+ public:
+  Threads() : before_(torch::get_num_threads()), change_(!std::getenv("OMP_NUM_THREADS")) {
+    if (change_) torch::set_num_threads(1);
+  }
+  ~Threads() {if (change_) torch::set_num_threads(before_);}
+ private:
+  const int before_;
+  const bool change_;
+};
 
 /// Positions of the owned points in the local fields, and their global index from 0
 void owned(const atlas::FunctionSpace & fs, std::vector<idx_t> & local, std::vector<int64_t> & global) {
@@ -168,7 +183,8 @@ MeshDecoder::MeshDecoder(const std::string & path, const oops::GeometryData & ou
   const bool isRoot = (comm.rank() == root);
   Data & d = *data_;
   d.dtype = singlePrecision ? torch::kFloat : torch::kDouble;
-  torch::NoGradGuard noGrad;
+  const torch::NoGradGuard noGrad;
+  const Threads threads;
 
   std::map<std::string, torch::Tensor> file;
   if (isRoot) {
@@ -320,7 +336,8 @@ atlas::FieldSet MeshDecoder::multiply(const atlas::Field & latent) const {
   util::Timer timer("saber::latent::MeshDecoder", "multiply");
   const Data & d = *data_;
   const eckit::mpi::Comm & comm = outer_.comm();
-  torch::NoGradGuard noGrad;
+  const torch::NoGradGuard noGrad;
+  const Threads threads;
 
   // Latent field on all tasks
   torch::Tensor z = torch::zeros({d.nz, d.ny * d.nx}, torch::kDouble);
@@ -386,7 +403,8 @@ atlas::Field MeshDecoder::multiplyAD(const atlas::FieldSet & fset) const {
   util::Timer timer("saber::latent::MeshDecoder", "multiplyAD");
   const Data & d = *data_;
   const eckit::mpi::Comm & comm = outer_.comm();
-  torch::NoGradGuard noGrad;
+  const torch::NoGradGuard noGrad;
+  const Threads threads;
 
   const int64_t ncell = d.cells.size(), nblock = d.blocks.size();
   torch::Tensor z = torch::zeros({d.nz, d.ny * d.nx}, d.dtype);
